@@ -1,125 +1,4 @@
-﻿//using IntervalTree;
-//using RecurrenceProblemSolution.Data;
-//using RecurrenceProblemSolution.Models;
-//using System;
-//using System.Collections.Generic;
-//using System.Linq;
-//using System.Reflection;
-
-
-//namespace RecurrenceProblemSolution.Services
-//{
-//    /// <summary>
-//    /// Provides interval-tree based querying and time overlap logic.
-//    /// </summary>
-//    public class IntervalService
-//    {
-//        private readonly TaskRepository _repo;
-
-//        public IntervalService(TaskRepository repo)
-//        {
-//            _repo = repo;
-//        }
-
-//        /// <summary>
-//        /// Loads caregiver tasks into an in-memory interval tree keyed by date ranges.
-//        /// Note: The interval tree uses [start, end) semantics so EndDate is converted to exclusive by adding one day.
-//        /// </summary>
-//        public IntervalTree<DateTime, TaskInterval> LoadTasksIntoIntervalTree(int caregiverId)
-//        {
-//            var tree = new IntervalTree<DateTime, TaskInterval>();
-
-//            var tasks = _repo.GetTasksForCaregiver(caregiverId);
-//            foreach (var task in tasks)
-//            {
-//                // IntervalTree requires [start, end) so make EndDate exclusive
-//                tree.Add(task.StartDate, task.EndDate.AddDays(1), task);
-//            }
-
-//            return tree;
-//        }
-
-//        /// <summary>
-//        /// Returns tasks that overlap both by date and time with the provided newTask.
-//        /// </summary>
-//        public List<TaskInterval> GetTimeConflicts(TaskInterval newTask)
-//        {
-//            var tree = LoadTasksIntoIntervalTree(newTask.CaregiverId);
-//            var dateConflicts = tree.Query(newTask.StartDate, newTask.EndDate.AddDays(1)).ToList();
-//            return dateConflicts.Where(t => IntervalsOverlap(t.StartTime, t.EndTime, newTask.StartTime, newTask.EndTime)).ToList();
-//        }
-
-//        /// <summary>
-//        /// Checks whether two time-of-day intervals overlap.
-//        /// Handles intervals that wrap past midnight, e.g. 22:00-02:00.
-//        /// </summary>
-//        public bool IntervalsOverlap(TimeSpan start1, TimeSpan end1, TimeSpan start2, TimeSpan end2)
-//        {
-//            var (s1, e1) = ToIntervalOn24Or48HourClock(start1, end1);
-//            var (s2, e2) = ToIntervalOn24Or48HourClock(start2, end2);
-
-//            return s1 < e2 && s2 < e1;
-//        }
-
-//        private static (int, int) ToIntervalOn24Or48HourClock(TimeSpan start, TimeSpan end)
-//        {
-//            int startMinutes = (int)start.TotalMinutes;
-//            int endMinutes = (int)end.TotalMinutes;
-
-//            if (endMinutes <= startMinutes)
-//            {
-//                // If end is less-than-or-equal start, it wraps past midnight
-//                endMinutes += 1440; // add one day in minutes
-//            }
-
-//            return (startMinutes, endMinutes);
-//        }
-
-//        public List<TaskInterval> GetMultiFactorConflicts(TaskInterval newTask, List<ConflictRule> rules)
-//        {
-//            var tree = LoadTasksIntoIntervalTree(newTask.CaregiverId);
-//            var dateConflicts = tree.Query(newTask.StartDate, newTask.EndDate.AddDays(1)).ToList();
-
-//            var timeConflicts = dateConflicts
-//                .Where(t => IntervalsOverlap(t.StartTime, t.EndTime, newTask.StartTime, newTask.EndTime))
-//                .ToList();
-
-//            var enabledProps = rules
-//                .Where(r => r.Enabled)
-//                .Select(r => r.PropertyName)
-//                .ToList();
-
-//            var taskType = typeof(TaskInterval);
-
-//            var conflicts = new List<TaskInterval>();
-
-//            foreach (var existing in timeConflicts)
-//            {
-//                foreach (var propName in enabledProps)
-//                {
-//                    var prop = taskType.GetProperty(propName,
-//                        BindingFlags.IgnoreCase | BindingFlags.Public | BindingFlags.Instance);
-
-//                    if (prop == null) continue;
-
-//                    var val1 = prop.GetValue(existing);
-//                    var val2 = prop.GetValue(newTask);
-
-//                    if (val1 != null && val2 != null && val1.Equals(val2))
-//                    {
-//                        conflicts.Add(existing);
-//                        break; // one matching factor is enough
-//                    }
-//                }
-//            }
-
-//            return conflicts;
-//        }
-
-//    }
-//}
-
-using IntervalTree;
+﻿using IntervalTree;
 using RecurrenceProblemSolution.Data;
 using RecurrenceProblemSolution.Models;
 using System;
@@ -305,20 +184,20 @@ namespace RecurrenceProblemSolution.Services
 
             var sw = Stopwatch.StartNew();
 
-            // 1️ Load caregiver tasks
-            var caregiverTree = LoadTasksIntoIntervalTree(newTask.CaregiverId);
-            Console.WriteLine($"[ConflictCheck] Caregiver tree load: {sw.ElapsedMilliseconds} ms");
+            //// 1️ Load caregiver tasks
+            //var caregiverTree = LoadTasksIntoIntervalTree(newTask.CaregiverId);
+            //Console.WriteLine($"[ConflictCheck] Caregiver tree load: {sw.ElapsedMilliseconds} ms");
 
-            // 2️ Load caretaker tasks
-            sw.Restart();
-            var caretakerTree = LoadTasksIntoIntervalTreeByCaretaker(newTask.CaretakerId);
-            Console.WriteLine($"[ConflictCheck] Caretaker tree load: {sw.ElapsedMilliseconds} ms");
+            //// 2️ Load caretaker tasks
+            //sw.Restart();
+            //var caretakerTree = LoadTasksIntoIntervalTreeByCaretaker(newTask.CaretakerId);
+            //Console.WriteLine($"[ConflictCheck] Caretaker tree load: {sw.ElapsedMilliseconds} ms");
 
             // 3️ Merge both lists (no duplicates)
             sw.Restart();
-            var dateConflicts = caregiverTree
+            var dateConflicts = Program.CaregiverIntervalTree
                 .Query(newTask.StartDate, newTask.EndDate.AddDays(1))
-                .Concat(caretakerTree.Query(newTask.StartDate, newTask.EndDate.AddDays(1)))
+                .Concat(Program.CaretakerIntervalTree.Query(newTask.StartDate, newTask.EndDate.AddDays(1)))
                 .Where(t => t.StartDate <= newTask.EndDate && t.EndDate >= newTask.StartDate)
                 .DistinctBy(t => t.Id)
                 .ToList();
