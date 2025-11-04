@@ -282,6 +282,28 @@ class Program
         public string RecurrenceRule { get; set; } = string.Empty;
         public string? ServiceType { get; set; }
     }
+    
+    // Deletion strategy classes
+    public enum DeletionStrategyType
+    {
+        ExceptionList,    // Use schedule_exceptions table
+        SplitPattern      // Split into multiple patterns
+    }
+    
+    public class PatternSplitInfo
+    {
+        public DateTime RangeStart { get; set; }
+        public DateTime RangeEnd { get; set; }
+        public string RecurrenceRule { get; set; } = string.Empty;
+    }
+    
+    public class DeletionStrategy
+    {
+        public DeletionStrategyType StrategyType { get; set; }
+        public string StrategyName { get; set; } = string.Empty;
+        public string Reason { get; set; } = string.Empty;
+        public List<PatternSplitInfo>? SplitPoints { get; set; }
+    }
 
     public class BatchScheduleInfo
     {
@@ -739,15 +761,906 @@ class Program
     static void DeleteScheduleFlow(NpgsqlConnection conn)
     {
         Console.WriteLine("\n=== Delete Schedule ===");
+        Console.WriteLine("Choose deletion type:");
+        Console.WriteLine("1. Delete entire schedule (mark as inactive)");
+        Console.WriteLine("2. Delete specific occurrence(s)");
+        Console.WriteLine("3. Delete by date range");
+        Console.WriteLine("4. View and recover deleted schedules");
+        Console.Write("\nEnter choice (1-4): ");
+        
+        string choice = Console.ReadLine() ?? "1";
+        
+        switch (choice)
+        {
+            case "1":
+                DeleteEntireSchedule(conn);
+                break;
+            case "2":
+                DeleteSpecificOccurrences(conn);
+                break;
+            case "3":
+                DeleteByDateRange(conn);
+                break;
+            case "4":
+                ViewAndRecoverDeleted(conn);
+                break;
+            default:
+                Console.WriteLine("❌ Invalid choice");
+                break;
+        }
+    }
+    
+    // ========================================
+    // DELETE METHODS
+    // ========================================
+    
+    // 1. Delete Entire Schedule (Soft Delete)
+    static void DeleteEntireSchedule(NpgsqlConnection conn)
+    {
         Console.Write("Enter schedule ID to delete: ");
-        int scheduleId = int.Parse(Console.ReadLine()!);
-
-        string sql = @"DELETE FROM schedule WHERE schedule_id = @id;";
+        if (!int.TryParse(Console.ReadLine(), out int scheduleId))
+        {
+            Console.WriteLine("❌ Invalid schedule ID");
+            return;
+        }
+        
+        // Show schedule details before deletion
+        ShowScheduleDetails(conn, scheduleId);
+        
+        Console.Write("\n⚠️  This will mark all patterns as inactive. Continue? (y/N): ");
+        if (!Console.ReadLine()?.Equals("y", StringComparison.OrdinalIgnoreCase) ?? true)
+        {
+            Console.WriteLine("❌ Deletion cancelled");
+            return;
+        }
+        
+        using var tran = conn.BeginTransaction();
+        try
+        {
+            // Mark all patterns as inactive
+            string sql = @"
+                UPDATE schedule_pattern 
+                SET is_active = false, 
+                    modified_on = NOW()
+                WHERE schedule_id = @id
+                RETURNING pattern_id;
+            ";
+            
+            using var cmd = new NpgsqlCommand(sql, conn, tran);
+            cmd.Parameters.AddWithValue("@id", scheduleId);
+            
+            int deletedCount = 0;
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read()) deletedCount++;
+            reader.Close();
+            
+            // Update schedule status
+            string updateScheduleSql = @"
+                UPDATE schedule 
+                SET modified_on = NOW()
+                WHERE schedule_id = @id;
+            ";
+            
+            using var updateCmd = new NpgsqlCommand(updateScheduleSql, conn, tran);
+            updateCmd.Parameters.AddWithValue("@id", scheduleId);
+            updateCmd.ExecuteNonQuery();
+            
+            tran.Commit();
+            Console.WriteLine($"✅ Successfully marked {deletedCount} pattern(s) as inactive for schedule {scheduleId}");
+        }
+        catch (Exception ex)
+        {
+            tran.Rollback();
+            Console.WriteLine($"❌ Error deleting schedule: {ex.Message}");
+        }
+    }
+    
+    // 2. Delete Specific Occurrences (Smart deletion strategy)
+    static void DeleteSpecificOccurrences(NpgsqlConnection conn)
+    {
+        Console.Write("Enter schedule ID: ");
+        if (!int.TryParse(Console.ReadLine(), out int scheduleId))
+        {
+            Console.WriteLine("❌ Invalid schedule ID");
+            return;
+        }
+        
+        // Show schedule details
+        ShowScheduleDetails(conn, scheduleId);
+        
+        Console.WriteLine("\nEnter dates to delete (comma-separated, yyyy-MM-dd format):");
+        Console.WriteLine("Example: 2025-11-10,2025-11-15,2025-11-20");
+        string input = Console.ReadLine() ?? "";
+        
+        var datesToDelete = new List<DateTime>();
+        foreach (var dateStr in input.Split(','))
+        {
+            if (DateTime.TryParse(dateStr.Trim(), out DateTime date))
+            {
+                datesToDelete.Add(date.Date);
+            }
+        }
+        
+        if (!datesToDelete.Any())
+        {
+            Console.WriteLine("❌ No valid dates provided");
+            return;
+        }
+        
+        datesToDelete = datesToDelete.OrderBy(d => d).ToList();
+        
+        Console.WriteLine($"\n📋 You are about to delete {datesToDelete.Count} occurrence(s):");
+        foreach (var date in datesToDelete)
+        {
+            Console.WriteLine($"   - {date:yyyy-MM-dd} ({date.DayOfWeek})");
+        }
+        
+        Console.Write("\nEnter reason for deletion (optional): ");
+        string reason = Console.ReadLine() ?? "";
+        
+        // 🎯 SMART DELETION STRATEGY
+        var strategy = DetermineDeletionStrategy(conn, scheduleId, datesToDelete);
+        
+        Console.WriteLine($"\n🔍 Deletion Analysis:");
+        Console.WriteLine($"   Strategy: {strategy.StrategyName}");
+        Console.WriteLine($"   Reason: {strategy.Reason}");
+        
+        if (strategy.StrategyType == DeletionStrategyType.SplitPattern && strategy.SplitPoints != null)
+        {
+            Console.WriteLine($"   This will create {strategy.SplitPoints.Count + 1} pattern(s):");
+            for (int i = 0; i < strategy.SplitPoints.Count + 1; i++)
+            {
+                if (i < strategy.SplitPoints.Count)
+                {
+                    var split = strategy.SplitPoints[i];
+                    Console.WriteLine($"      Pattern {i + 1}: {split.RangeStart:yyyy-MM-dd} to {split.RangeEnd:yyyy-MM-dd}");
+                }
+            }
+        }
+        
+        Console.Write("\nConfirm deletion? (y/N): ");
+        if (!Console.ReadLine()?.Equals("y", StringComparison.OrdinalIgnoreCase) ?? true)
+        {
+            Console.WriteLine("❌ Deletion cancelled");
+            return;
+        }
+        
+        using var tran = conn.BeginTransaction();
+        try
+        {
+            if (strategy.StrategyType == DeletionStrategyType.SplitPattern && strategy.SplitPoints != null)
+            {
+                // Split pattern approach
+                ExecutePatternSplitDeletion(conn, tran, scheduleId, strategy.SplitPoints, reason);
+            }
+            else
+            {
+                // Exception list approach
+                ExecuteExceptionListDeletion(conn, tran, scheduleId, datesToDelete, reason);
+            }
+            
+            tran.Commit();
+            Console.WriteLine($"✅ Successfully deleted {datesToDelete.Count} occurrence(s) for schedule {scheduleId}");
+            Console.WriteLine($"   Method: {strategy.StrategyName}");
+        }
+        catch (Exception ex)
+        {
+            tran.Rollback();
+            Console.WriteLine($"❌ Error: {ex.Message}");
+        }
+    }
+    
+    // 3. Delete by Date Range
+    static void DeleteByDateRange(NpgsqlConnection conn)
+    {
+        Console.Write("Enter schedule ID: ");
+        if (!int.TryParse(Console.ReadLine(), out int scheduleId))
+        {
+            Console.WriteLine("❌ Invalid schedule ID");
+            return;
+        }
+        
+        ShowScheduleDetails(conn, scheduleId);
+        
+        Console.Write("\nEnter start date (yyyy-MM-dd): ");
+        if (!DateTime.TryParse(Console.ReadLine(), out DateTime startDate))
+        {
+            Console.WriteLine("❌ Invalid start date");
+            return;
+        }
+        
+        Console.Write("Enter end date (yyyy-MM-dd): ");
+        if (!DateTime.TryParse(Console.ReadLine(), out DateTime endDate))
+        {
+            Console.WriteLine("❌ Invalid end date");
+            return;
+        }
+        
+        // Preview occurrences in this range
+        Console.WriteLine($"\n📋 Previewing occurrences in range {startDate:yyyy-MM-dd} to {endDate:yyyy-MM-dd}...");
+        
+        // Get pattern info
+        string patternSql = @"
+            SELECT pattern_id, start_date, end_date, recurrence_rule
+            FROM schedule_pattern
+            WHERE schedule_id = @schedule_id
+              AND is_active = true;
+        ";
+        
+        var occurrencesToDelete = new List<DateTime>();
+        
+        using (var cmd = new NpgsqlCommand(patternSql, conn))
+        {
+            cmd.Parameters.AddWithValue("@schedule_id", scheduleId);
+            
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                DateTime patternStart = reader.GetDateTime(1);
+                DateTime patternEnd = reader.GetDateTime(2);
+                string rule = reader.GetString(3);
+                
+                var allOccurrences = RecurrenceMaterializer.Materialize(patternStart, patternEnd, rule);
+                var inRange = allOccurrences.Where(d => d >= startDate && d <= endDate).ToList();
+                occurrencesToDelete.AddRange(inRange);
+            }
+        }
+        
+        if (!occurrencesToDelete.Any())
+        {
+            Console.WriteLine("   No occurrences found in this date range");
+            return;
+        }
+        
+        Console.WriteLine($"   Found {occurrencesToDelete.Count} occurrence(s) to delete:");
+        foreach (var date in occurrencesToDelete.OrderBy(d => d).Take(10))
+        {
+            Console.WriteLine($"      - {date:yyyy-MM-dd} ({date.DayOfWeek})");
+        }
+        if (occurrencesToDelete.Count > 10)
+        {
+            Console.WriteLine($"      ... and {occurrencesToDelete.Count - 10} more");
+        }
+        
+        Console.Write("\nEnter reason for deletion (optional): ");
+        string reason = Console.ReadLine() ?? "";
+        
+        Console.Write($"\nDelete {occurrencesToDelete.Count} occurrence(s)? (y/N): ");
+        if (!Console.ReadLine()?.Equals("y", StringComparison.OrdinalIgnoreCase) ?? true)
+        {
+            Console.WriteLine("❌ Deletion cancelled");
+            return;
+        }
+        
+        using var tran = conn.BeginTransaction();
+        try
+        {
+            int insertedCount = 0;
+            
+            foreach (var date in occurrencesToDelete)
+            {
+                string sql = @"
+                    INSERT INTO schedule_exceptions 
+                        (schedule_id, occurrence_date, reason, deleted_at, is_active)
+                    VALUES 
+                        (@schedule_id, @occurrence_date, @reason, NOW(), true)
+                    ON CONFLICT (schedule_id, occurrence_date) 
+                    DO UPDATE SET 
+                        is_active = true,
+                        deleted_at = NOW(),
+                        reason = EXCLUDED.reason;
+                ";
+                
+                using var cmd = new NpgsqlCommand(sql, conn, tran);
+                cmd.Parameters.AddWithValue("@schedule_id", scheduleId);
+                cmd.Parameters.AddWithValue("@occurrence_date", date);
+                cmd.Parameters.AddWithValue("@reason", string.IsNullOrWhiteSpace(reason) ? DBNull.Value : reason);
+                
+                insertedCount += cmd.ExecuteNonQuery();
+            }
+            
+            tran.Commit();
+            Console.WriteLine($"✅ Successfully deleted {insertedCount} occurrence(s) from schedule {scheduleId}");
+        }
+        catch (Exception ex)
+        {
+            tran.Rollback();
+            Console.WriteLine($"❌ Error: {ex.Message}");
+        }
+    }
+    
+    // 4. View and Recover Deleted Schedules/Occurrences
+    static void ViewAndRecoverDeleted(NpgsqlConnection conn)
+    {
+        Console.WriteLine("\n=== Deleted Items ===");
+        Console.WriteLine("1. View deleted schedules (inactive patterns)");
+        Console.WriteLine("2. View deleted occurrences (exceptions)");
+        Console.WriteLine("3. Recover deleted schedule");
+        Console.WriteLine("4. Recover deleted occurrences");
+        Console.Write("\nEnter choice (1-4): ");
+        
+        string choice = Console.ReadLine() ?? "1";
+        
+        switch (choice)
+        {
+            case "1":
+                ViewInactiveSchedules(conn);
+                break;
+            case "2":
+                ViewDeletedOccurrences(conn);
+                break;
+            case "3":
+                RecoverInactiveSchedule(conn);
+                break;
+            case "4":
+                RecoverDeletedOccurrences(conn);
+                break;
+        }
+    }
+    
+    static void ViewInactiveSchedules(NpgsqlConnection conn)
+    {
+        Console.WriteLine("\n=== Inactive Schedules ===");
+        
+        string sql = @"
+            SELECT s.schedule_id, c.client_name, cg.caregiver_name, 
+                   sp.start_date, sp.end_date, sp.modified_on,
+                   COUNT(*) as pattern_count
+            FROM schedule s
+            JOIN schedule_pattern sp ON s.schedule_id = sp.schedule_id
+            JOIN client c ON s.client_id = c.client_id
+            JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
+            WHERE sp.is_active = false
+            GROUP BY s.schedule_id, c.client_name, cg.caregiver_name, 
+                     sp.start_date, sp.end_date, sp.modified_on
+            ORDER BY sp.modified_on DESC;
+        ";
+        
+        using var cmd = new NpgsqlCommand(sql, conn);
+        using var reader = cmd.ExecuteReader();
+        
+        int count = 0;
+        while (reader.Read())
+        {
+            count++;
+            Console.WriteLine($"Schedule {reader.GetInt32(0)}: {reader.GetString(1)} → {reader.GetString(2)}");
+            Console.WriteLine($"   Period: {reader.GetDateTime(3):yyyy-MM-dd} to {reader.GetDateTime(4):yyyy-MM-dd}");
+            Console.WriteLine($"   Deleted: {reader.GetDateTime(5):yyyy-MM-dd HH:mm}");
+            Console.WriteLine($"   Patterns: {reader.GetInt32(6)}");
+            Console.WriteLine();
+        }
+        
+        if (count == 0)
+        {
+            Console.WriteLine("No inactive schedules found");
+        }
+    }
+    
+    static void ViewDeletedOccurrences(NpgsqlConnection conn)
+    {
+        Console.WriteLine("\n=== Deleted Occurrences (Exceptions) ===");
+        
+        string sql = @"
+            SELECT se.exception_id, se.schedule_id, c.client_name, cg.caregiver_name,
+                   se.occurrence_date, se.reason, se.deleted_at
+            FROM schedule_exceptions se
+            JOIN schedule s ON se.schedule_id = s.schedule_id
+            JOIN client c ON s.client_id = c.client_id
+            JOIN schedule_pattern sp ON s.schedule_id = sp.schedule_id
+            JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
+            WHERE se.is_active = true
+            ORDER BY se.deleted_at DESC
+            LIMIT 50;
+        ";
+        
+        using var cmd = new NpgsqlCommand(sql, conn);
+        using var reader = cmd.ExecuteReader();
+        
+        int count = 0;
+        while (reader.Read())
+        {
+            count++;
+            Console.WriteLine($"Exception {reader.GetInt32(0)} | Schedule {reader.GetInt32(1)}");
+            Console.WriteLine($"   {reader.GetString(2)} → {reader.GetString(3)}");
+            Console.WriteLine($"   Date: {reader.GetDateTime(4):yyyy-MM-dd}");
+            if (!reader.IsDBNull(5))
+                Console.WriteLine($"   Reason: {reader.GetString(5)}");
+            Console.WriteLine($"   Deleted: {reader.GetDateTime(6):yyyy-MM-dd HH:mm}");
+            Console.WriteLine();
+        }
+        
+        if (count == 0)
+        {
+            Console.WriteLine("No deleted occurrences found");
+        }
+    }
+    
+    static void RecoverInactiveSchedule(NpgsqlConnection conn)
+    {
+        ViewInactiveSchedules(conn);
+        
+        Console.Write("\nEnter schedule ID to recover: ");
+        if (!int.TryParse(Console.ReadLine(), out int scheduleId))
+        {
+            Console.WriteLine("❌ Invalid schedule ID");
+            return;
+        }
+        
+        using var tran = conn.BeginTransaction();
+        try
+        {
+            string sql = @"
+                UPDATE schedule_pattern 
+                SET is_active = true,
+                    modified_on = NOW()
+                WHERE schedule_id = @id
+                  AND is_active = false
+                RETURNING pattern_id;
+            ";
+            
+            using var cmd = new NpgsqlCommand(sql, conn, tran);
+            cmd.Parameters.AddWithValue("@id", scheduleId);
+            
+            int recoveredCount = 0;
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read()) recoveredCount++;
+            
+            tran.Commit();
+            Console.WriteLine($"✅ Recovered {recoveredCount} pattern(s) for schedule {scheduleId}");
+        }
+        catch (Exception ex)
+        {
+            tran.Rollback();
+            Console.WriteLine($"❌ Error: {ex.Message}");
+        }
+    }
+    
+    static void RecoverDeletedOccurrences(NpgsqlConnection conn)
+    {
+        Console.Write("Enter schedule ID: ");
+        if (!int.TryParse(Console.ReadLine(), out int scheduleId))
+        {
+            Console.WriteLine("❌ Invalid schedule ID");
+            return;
+        }
+        
+        // Show deleted occurrences for this schedule
+        Console.WriteLine($"\n=== Deleted Occurrences for Schedule {scheduleId} ===");
+        
+        string viewSql = @"
+            SELECT exception_id, occurrence_date, reason, deleted_at
+            FROM schedule_exceptions
+            WHERE schedule_id = @schedule_id
+              AND is_active = true
+            ORDER BY occurrence_date;
+        ";
+        
+        var exceptions = new List<(int id, DateTime date)>();
+        
+        using (var cmd = new NpgsqlCommand(viewSql, conn))
+        {
+            cmd.Parameters.AddWithValue("@schedule_id", scheduleId);
+            
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                int exceptionId = reader.GetInt32(0);
+                DateTime date = reader.GetDateTime(1);
+                exceptions.Add((exceptionId, date));
+                
+                Console.WriteLine($"{exceptionId}. {date:yyyy-MM-dd} ({date.DayOfWeek})");
+                if (!reader.IsDBNull(2))
+                    Console.WriteLine($"   Reason: {reader.GetString(2)}");
+            }
+        }
+        
+        if (!exceptions.Any())
+        {
+            Console.WriteLine("No deleted occurrences found for this schedule");
+            return;
+        }
+        
+        Console.WriteLine("\nRecovery options:");
+        Console.WriteLine("1. Recover all deleted occurrences");
+        Console.WriteLine("2. Recover specific dates");
+        Console.Write("\nEnter choice (1-2): ");
+        
+        string choice = Console.ReadLine() ?? "1";
+        
+        List<int> exceptionIdsToRecover;
+        
+        if (choice == "2")
+        {
+            Console.WriteLine("Enter dates to recover (comma-separated, yyyy-MM-dd):");
+            string input = Console.ReadLine() ?? "";
+            
+            var datesToRecover = new List<DateTime>();
+            foreach (var dateStr in input.Split(','))
+            {
+                if (DateTime.TryParse(dateStr.Trim(), out DateTime date))
+                {
+                    datesToRecover.Add(date.Date);
+                }
+            }
+            
+            exceptionIdsToRecover = exceptions
+                .Where(e => datesToRecover.Contains(e.date))
+                .Select(e => e.id)
+                .ToList();
+        }
+        else
+        {
+            exceptionIdsToRecover = exceptions.Select(e => e.id).ToList();
+        }
+        
+        if (!exceptionIdsToRecover.Any())
+        {
+            Console.WriteLine("❌ No valid occurrences selected");
+            return;
+        }
+        
+        using var tran = conn.BeginTransaction();
+        try
+        {
+            string sql = @"
+                UPDATE schedule_exceptions
+                SET is_active = false
+                WHERE exception_id = ANY(@exception_ids);
+            ";
+            
+            using var cmd = new NpgsqlCommand(sql, conn, tran);
+            cmd.Parameters.AddWithValue("@exception_ids", exceptionIdsToRecover.ToArray());
+            
+            int recoveredCount = cmd.ExecuteNonQuery();
+            
+            tran.Commit();
+            Console.WriteLine($"✅ Recovered {recoveredCount} occurrence(s) for schedule {scheduleId}");
+        }
+        catch (Exception ex)
+        {
+            tran.Rollback();
+            Console.WriteLine($"❌ Error: {ex.Message}");
+        }
+    }
+    
+    // ========================================
+    // SMART DELETION STRATEGY METHODS
+    // ========================================
+    
+    static DeletionStrategy DetermineDeletionStrategy(NpgsqlConnection conn, int scheduleId, List<DateTime> datesToDelete)
+    {
+        // Get pattern info
+        var patternInfo = GetPatternInfo(conn, scheduleId);
+        if (patternInfo == null)
+        {
+            return new DeletionStrategy
+            {
+                StrategyType = DeletionStrategyType.ExceptionList,
+                StrategyName = "Exception List",
+                Reason = "Could not retrieve pattern information"
+            };
+        }
+        
+        // Materialize all occurrences
+        var allOccurrences = RecurrenceMaterializer.Materialize(
+            patternInfo.Value.StartDate,
+            patternInfo.Value.EndDate,
+            patternInfo.Value.RecurrenceRule
+        ).OrderBy(d => d).ToList();
+        
+        int totalOccurrences = allOccurrences.Count;
+        int deletionCount = datesToDelete.Count;
+        
+        // STRATEGY 1: Few deletions (< 5) → Split into patterns
+        if (deletionCount < 5 && deletionCount < totalOccurrences * 0.2)
+        {
+            // Check if deletions create a clear split pattern
+            var splits = CalculatePatternSplits(allOccurrences, datesToDelete, patternInfo.Value.RecurrenceRule);
+            
+            if (splits != null && splits.Count <= 5) // Don't create too many patterns
+            {
+                return new DeletionStrategy
+                {
+                    StrategyType = DeletionStrategyType.SplitPattern,
+                    StrategyName = "Pattern Splitting",
+                    Reason = $"Few deletions ({deletionCount}) creating {splits.Count} clean pattern segments",
+                    SplitPoints = splits
+                };
+            }
+        }
+        
+        // STRATEGY 2: Contiguous range → Split into before/after
+        if (IsContiguousRange(datesToDelete, allOccurrences))
+        {
+            var splits = CreateBeforeAfterSplit(allOccurrences, datesToDelete, patternInfo.Value.RecurrenceRule);
+            
+            if (splits != null && splits.Count <= 2)
+            {
+                return new DeletionStrategy
+                {
+                    StrategyType = DeletionStrategyType.SplitPattern,
+                    StrategyName = "Before/After Split",
+                    Reason = $"Contiguous range deletion - splitting into {splits.Count} pattern(s)",
+                    SplitPoints = splits
+                };
+            }
+        }
+        
+        // STRATEGY 3: Many deletions or irregular → Use exception list
+        return new DeletionStrategy
+        {
+            StrategyType = DeletionStrategyType.ExceptionList,
+            StrategyName = "Exception List",
+            Reason = deletionCount >= 5 
+                ? $"Many deletions ({deletionCount}) - exception list more efficient"
+                : $"Irregular deletion pattern - exception list more appropriate"
+        };
+    }
+    
+    static (DateTime StartDate, DateTime EndDate, string RecurrenceRule, int PatternId, TimeSpan StartTime, TimeSpan EndTime, int CaregiverId, string? ServiceType)? 
+        GetPatternInfo(NpgsqlConnection conn, int scheduleId)
+    {
+        string sql = @"
+            SELECT start_date, end_date, recurrence_rule, pattern_id, 
+                   start_time, end_time, caregiver_id, service_type
+            FROM schedule_pattern
+            WHERE schedule_id = @schedule_id
+              AND is_active = true
+            LIMIT 1;
+        ";
+        
+        using var cmd = new NpgsqlCommand(sql, conn);
+        cmd.Parameters.AddWithValue("@schedule_id", scheduleId);
+        
+        using var reader = cmd.ExecuteReader();
+        if (reader.Read())
+        {
+            return (
+                reader.GetDateTime(0),
+                reader.GetDateTime(1),
+                reader.GetString(2),
+                reader.GetInt32(3),
+                reader.GetTimeSpan(4),
+                reader.GetTimeSpan(5),
+                reader.GetInt32(6),
+                reader.IsDBNull(7) ? null : reader.GetString(7)
+            );
+        }
+        
+        return null;
+    }
+    
+    static List<PatternSplitInfo>? CalculatePatternSplits(List<DateTime> allOccurrences, List<DateTime> datesToDelete, string recurrenceRule)
+    {
+        var splits = new List<PatternSplitInfo>();
+        var deleteSet = datesToDelete.ToHashSet();
+        
+        DateTime? currentRangeStart = null;
+        
+        foreach (var occurrence in allOccurrences)
+        {
+            if (deleteSet.Contains(occurrence))
+            {
+                // This date is being deleted - close current range if exists
+                if (currentRangeStart.HasValue)
+                {
+                    var prevDate = allOccurrences.Where(d => d < occurrence).LastOrDefault();
+                    if (prevDate != default && prevDate >= currentRangeStart.Value)
+                    {
+                        splits.Add(new PatternSplitInfo
+                        {
+                            RangeStart = currentRangeStart.Value,
+                            RangeEnd = prevDate,
+                            RecurrenceRule = recurrenceRule
+                        });
+                    }
+                    currentRangeStart = null;
+                }
+            }
+            else
+            {
+                // This date is kept - start or continue range
+                if (!currentRangeStart.HasValue)
+                {
+                    currentRangeStart = occurrence;
+                }
+            }
+        }
+        
+        // Close final range
+        if (currentRangeStart.HasValue)
+        {
+            splits.Add(new PatternSplitInfo
+            {
+                RangeStart = currentRangeStart.Value,
+                RangeEnd = allOccurrences.Last(),
+                RecurrenceRule = recurrenceRule
+            });
+        }
+        
+        return splits.Any() ? splits : null;
+    }
+    
+    static bool IsContiguousRange(List<DateTime> datesToDelete, List<DateTime> allOccurrences)
+    {
+        if (datesToDelete.Count <= 1) return true;
+        
+        var sorted = datesToDelete.OrderBy(d => d).ToList();
+        var allSet = allOccurrences.ToHashSet();
+        
+        // Check if all dates between first and last are also being deleted
+        var first = sorted.First();
+        var last = sorted.Last();
+        
+        var expectedDates = allOccurrences.Where(d => d >= first && d <= last).ToList();
+        
+        return expectedDates.Count == sorted.Count && expectedDates.SequenceEqual(sorted);
+    }
+    
+    static List<PatternSplitInfo>? CreateBeforeAfterSplit(List<DateTime> allOccurrences, List<DateTime> datesToDelete, string recurrenceRule)
+    {
+        var splits = new List<PatternSplitInfo>();
+        var firstDelete = datesToDelete.Min();
+        var lastDelete = datesToDelete.Max();
+        
+        var beforeDates = allOccurrences.Where(d => d < firstDelete).ToList();
+        var afterDates = allOccurrences.Where(d => d > lastDelete).ToList();
+        
+        if (beforeDates.Any())
+        {
+            splits.Add(new PatternSplitInfo
+            {
+                RangeStart = beforeDates.First(),
+                RangeEnd = beforeDates.Last(),
+                RecurrenceRule = recurrenceRule
+            });
+        }
+        
+        if (afterDates.Any())
+        {
+            splits.Add(new PatternSplitInfo
+            {
+                RangeStart = afterDates.First(),
+                RangeEnd = afterDates.Last(),
+                RecurrenceRule = recurrenceRule
+            });
+        }
+        
+        return splits.Any() ? splits : null;
+    }
+    
+    static void ExecutePatternSplitDeletion(NpgsqlConnection conn, NpgsqlTransaction tran, int scheduleId, List<PatternSplitInfo> splits, string reason)
+    {
+        // Get current pattern info
+        var patternInfo = GetPatternInfo(conn, scheduleId);
+        if (patternInfo == null)
+        {
+            throw new Exception("Pattern not found");
+        }
+        
+        // Mark old pattern as inactive
+        string deactivateSql = @"
+            UPDATE schedule_pattern
+            SET is_active = false,
+                modified_on = NOW()
+            WHERE schedule_id = @schedule_id
+              AND is_active = true;
+        ";
+        
+        using (var cmd = new NpgsqlCommand(deactivateSql, conn, tran))
+        {
+            cmd.Parameters.AddWithValue("@schedule_id", scheduleId);
+            cmd.ExecuteNonQuery();
+        }
+        
+        // Create new patterns for each split
+        string insertSql = @"
+            INSERT INTO schedule_pattern 
+                (schedule_id, caregiver_id, start_date, end_date, start_time, end_time, service_type, recurrence_rule, is_active, created_on)
+            VALUES 
+                (@schedule_id, @caregiver_id, @start_date, @end_date, @start_time, @end_time, @service_type, @recurrence_rule, true, NOW());
+        ";
+        
+        foreach (var split in splits)
+        {
+            using var cmd = new NpgsqlCommand(insertSql, conn, tran);
+            cmd.Parameters.AddWithValue("@schedule_id", scheduleId);
+            cmd.Parameters.AddWithValue("@caregiver_id", patternInfo.Value.CaregiverId);
+            cmd.Parameters.AddWithValue("@start_date", split.RangeStart);
+            cmd.Parameters.AddWithValue("@end_date", split.RangeEnd);
+            cmd.Parameters.AddWithValue("@start_time", patternInfo.Value.StartTime);
+            cmd.Parameters.AddWithValue("@end_time", patternInfo.Value.EndTime);
+            cmd.Parameters.AddWithValue("@service_type", patternInfo.Value.ServiceType ?? (object)DBNull.Value);
+            cmd.Parameters.AddWithValue("@recurrence_rule", split.RecurrenceRule);
+            
+            cmd.ExecuteNonQuery();
+        }
+        
+        Console.WriteLine($"   📦 Created {splits.Count} new pattern(s) from split");
+    }
+    
+    static void ExecuteExceptionListDeletion(NpgsqlConnection conn, NpgsqlTransaction tran, int scheduleId, List<DateTime> datesToDelete, string reason)
+    {
+        foreach (var date in datesToDelete)
+        {
+            string sql = @"
+                INSERT INTO schedule_exceptions 
+                    (schedule_id, occurrence_date, reason, deleted_at, is_active)
+                VALUES 
+                    (@schedule_id, @occurrence_date, @reason, NOW(), true)
+                ON CONFLICT (schedule_id, occurrence_date) 
+                DO UPDATE SET 
+                    is_active = true,
+                    deleted_at = NOW(),
+                    reason = EXCLUDED.reason;
+            ";
+            
+            using var cmd = new NpgsqlCommand(sql, conn, tran);
+            cmd.Parameters.AddWithValue("@schedule_id", scheduleId);
+            cmd.Parameters.AddWithValue("@occurrence_date", date);
+            cmd.Parameters.AddWithValue("@reason", string.IsNullOrWhiteSpace(reason) ? DBNull.Value : reason);
+            
+            cmd.ExecuteNonQuery();
+        }
+        
+        Console.WriteLine($"   📝 Added {datesToDelete.Count} exception(s) to schedule_exceptions table");
+    }
+    
+    // Helper: Show schedule details before deletion
+    static void ShowScheduleDetails(NpgsqlConnection conn, int scheduleId)
+    {
+        string sql = @"
+            SELECT s.schedule_id, c.client_name, cg.caregiver_name,
+                   sp.start_date, sp.end_date, sp.recurrence_rule,
+                   sp.start_time, sp.end_time, sp.pattern_id
+            FROM schedule s
+            JOIN schedule_pattern sp ON s.schedule_id = sp.schedule_id
+            JOIN client c ON s.client_id = c.client_id
+            JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
+            WHERE s.schedule_id = @id
+              AND sp.is_active = true;
+        ";
+        
         using var cmd = new NpgsqlCommand(sql, conn);
         cmd.Parameters.AddWithValue("@id", scheduleId);
-
-        int rows = cmd.ExecuteNonQuery();
-        Console.WriteLine(rows > 0 ? "🗑️ Schedule deleted." : "⚠️ Schedule not found.");
+        
+        using var reader = cmd.ExecuteReader();
+        
+        Console.WriteLine($"\n📋 Schedule {scheduleId} Details:");
+        int patternCount = 0;
+        
+        while (reader.Read())
+        {
+            patternCount++;
+            if (patternCount == 1)
+            {
+                Console.WriteLine($"   Client: {reader.GetString(1)}");
+                Console.WriteLine($"   Caregiver: {reader.GetString(2)}");
+            }
+            
+            Console.WriteLine($"\n   Pattern {reader.GetInt32(8)}:");
+            Console.WriteLine($"      Period: {reader.GetDateTime(3):yyyy-MM-dd} to {reader.GetDateTime(4):yyyy-MM-dd}");
+            Console.WriteLine($"      Time: {reader.GetTimeSpan(6):hh\\:mm} - {reader.GetTimeSpan(7):hh\\:mm}");
+            Console.WriteLine($"      Rule: {reader.GetString(5)}");
+            
+            // Show sample occurrences
+            var occurrences = RecurrenceMaterializer.Materialize(
+                reader.GetDateTime(3),
+                reader.GetDateTime(4),
+                reader.GetString(5)
+            );
+            
+            Console.WriteLine($"      Total occurrences: {occurrences.Count}");
+            if (occurrences.Any())
+            {
+                Console.WriteLine($"      First: {occurrences.First():yyyy-MM-dd}, Last: {occurrences.Last():yyyy-MM-dd}");
+            }
+        }
+        
+        if (patternCount == 0)
+        {
+            Console.WriteLine("   ⚠️  Schedule not found or already inactive");
+        }
     }
 
 
@@ -902,22 +1815,6 @@ class Program
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
-    static void InsertSchedulePattern(NpgsqlConnection conn, NpgsqlTransaction tran, int scheduleId,
-        DateTime startDate, DateTime endDate, string recurrenceRule)
-    {
-        string sql = @"
-            INSERT INTO schedule_pattern (schedule_id, start_date, end_date, start_time, end_time, recurrence_rule)
-            VALUES (@schedule_id, @start_date, @end_date, '08:00', '16:00', @recurrence_rule);
-        ";
-
-        using var cmd = new NpgsqlCommand(sql, conn, tran);
-        cmd.Parameters.AddWithValue("@schedule_id", scheduleId);
-        cmd.Parameters.AddWithValue("@start_date", startDate);
-        cmd.Parameters.AddWithValue("@end_date", endDate);
-        cmd.Parameters.AddWithValue("@recurrence_rule", recurrenceRule);
-
-        cmd.ExecuteNonQuery();
-    }
 
     static void InsertSchedulePatternWithDetails(NpgsqlConnection conn, NpgsqlTransaction tran, int scheduleId,
         DateTime startDate, DateTime endDate, TimeSpan startTime, TimeSpan endTime, 
@@ -965,378 +1862,9 @@ class Program
         return result as int?;
     }
 
-    // CONFLICT DETECTION METHODS
-    static List<ScheduleConflict> DetectConflictsForNewSchedule(NpgsqlConnection conn, NewScheduleRequest newSchedule)
-    {
-        // Start performance monitoring
-        var stopwatch = Stopwatch.StartNew();
-        var initialMemory = GC.GetTotalMemory(false);
-        
-        var conflicts = new List<ScheduleConflict>();
+  
 
-        // Materialize the new schedule to get all occurrence dates
-        var newOccurrences = RecurrenceMaterializer.Materialize(
-            newSchedule.StartDate, 
-            newSchedule.EndDate, 
-            newSchedule.RecurrenceRule);
-
-        Console.WriteLine($"🔍 Starting conflict detection for {newOccurrences.Count} occurrences...");
-
-        foreach (var occurrenceDate in newOccurrences)
-        {
-            // Check each type of conflict for this date
-            conflicts.AddRange(CheckScheduleOverlap(conn, newSchedule, occurrenceDate));
-            conflicts.AddRange(CheckCaregiverAvailability(conn, newSchedule, occurrenceDate));
-            conflicts.AddRange(CheckCaregiverCompliance(conn, newSchedule, occurrenceDate));
-            conflicts.AddRange(CheckHourLimits(conn, newSchedule, occurrenceDate));
-            conflicts.AddRange(CheckClientPreferences(conn, newSchedule, occurrenceDate));
-        }
-
-        // Calculate performance metrics
-        stopwatch.Stop();
-        var finalMemory = GC.GetTotalMemory(false);
-        var metrics = new PerformanceMetrics
-        {
-            ExecutionTimeMs = stopwatch.ElapsedMilliseconds,
-            MemoryUsedBytes = Math.Max(0, finalMemory - initialMemory),
-            TotalOccurrencesChecked = newOccurrences.Count,
-            ConflictsFound = conflicts.Count,
-            PhaseDescription = "Conflict Detection"
-        };
-        
-        metrics.PrintMetrics();
-
-        return conflicts;
-    }
-
-    static List<ScheduleConflict> CheckScheduleOverlap(NpgsqlConnection conn, NewScheduleRequest newSchedule, DateTime occurrenceDate)
-    {
-        var conflicts = new List<ScheduleConflict>();
-
-        // Get existing schedules for the caregiver on this date
-        string sql = @"
-            SELECT c.client_name, sp.start_time, sp.end_time, cg.caregiver_name
-            FROM schedule s
-            JOIN schedule_pattern sp ON s.schedule_id = sp.schedule_id
-            JOIN client c ON s.client_id = c.client_id
-            JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
-            WHERE cg.caregiver_name = @caregiver_name
-              AND sp.start_date <= @occurrence_date
-              AND sp.end_date >= @occurrence_date;
-        ";
-
-        using var cmd = new NpgsqlCommand(sql, conn);
-        cmd.Parameters.AddWithValue("@caregiver_name", newSchedule.CaregiverName);
-        cmd.Parameters.AddWithValue("@occurrence_date", occurrenceDate);
-
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read())
-        {
-            var existingStartTime = reader.GetTimeSpan(reader.GetOrdinal("start_time"));
-            var existingEndTime = reader.GetTimeSpan(reader.GetOrdinal("end_time"));
-            var existingClient = reader.GetString(reader.GetOrdinal("client_name"));
-
-            // Check for overlap
-            if (TimesOverlap(newSchedule.StartTime, newSchedule.EndTime, existingStartTime, existingEndTime))
-            {
-                conflicts.Add(new ScheduleConflict
-                {
-                    Type = "ScheduleOverlap",
-                    Description = $"Caregiver {newSchedule.CaregiverName} already has a shift for {existingClient} from {existingStartTime:hh\\:mm} to {existingEndTime:hh\\:mm}",
-                    Date = occurrenceDate,
-                    CaregiverName = newSchedule.CaregiverName,
-                    ClientName = newSchedule.ClientName,
-                    Severity = "High"
-                });
-            }
-        }
-
-        return conflicts;
-    }
-
-    static List<ScheduleConflict> CheckCaregiverAvailability(NpgsqlConnection conn, NewScheduleRequest newSchedule, DateTime occurrenceDate)
-    {
-        var conflicts = new List<ScheduleConflict>();
-
-        // Get caregiver unavailability from database
-        string sql = @"
-            SELECT cu.start_date, cu.end_date, cu.start_time, cu.end_time, cu.reason
-            FROM caregiver_unavailability cu
-            JOIN caregiver c ON cu.caregiver_id = c.caregiver_id
-            WHERE c.caregiver_name = @caregiver_name 
-              AND cu.is_approved = TRUE
-              AND cu.end_date >= CURRENT_DATE
-              AND @occurrence_date BETWEEN cu.start_date AND cu.end_date;
-        ";
-
-        using var cmd = new NpgsqlCommand(sql, conn);
-        cmd.Parameters.AddWithValue("@caregiver_name", newSchedule.CaregiverName);
-        cmd.Parameters.AddWithValue("@occurrence_date", occurrenceDate.Date);
-        using var reader = cmd.ExecuteReader();
-
-        while (reader.Read())
-        {
-            string reason = reader.IsDBNull(reader.GetOrdinal("reason")) ? "Unavailable" : reader.GetString(reader.GetOrdinal("reason"));
-            conflicts.Add(new ScheduleConflict
-            {
-                Type = "CaregiverNotAvailable",
-                Description = $"Caregiver {newSchedule.CaregiverName} is unavailable ({reason})",
-                Date = occurrenceDate,
-                CaregiverName = newSchedule.CaregiverName,
-                ClientName = newSchedule.ClientName,
-                Severity = "Medium"
-            });
-        }
-
-        return conflicts;
-    }
-
-    static List<ScheduleConflict> CheckCaregiverCompliance(NpgsqlConnection conn, NewScheduleRequest newSchedule, DateTime occurrenceDate)
-    {
-        var conflicts = new List<ScheduleConflict>();
-
-        // Get caregiver profile from database
-        var caregiverProfile = GetCaregiverProfile(conn, newSchedule.CaregiverName);
-
-        if (caregiverProfile.LicenseExpiry.HasValue && occurrenceDate > caregiverProfile.LicenseExpiry.Value)
-        {
-            conflicts.Add(new ScheduleConflict
-            {
-                Type = "CaregiverComplianceExpired",
-                Description = $"Caregiver license expired on {caregiverProfile.LicenseExpiry.Value:yyyy-MM-dd}",
-                Date = occurrenceDate,
-                CaregiverName = newSchedule.CaregiverName,
-                ClientName = newSchedule.ClientName,
-                Severity = "Critical"
-            });
-        }
-
-        if (caregiverProfile.InsuranceExpiry.HasValue && occurrenceDate > caregiverProfile.InsuranceExpiry.Value)
-        {
-            conflicts.Add(new ScheduleConflict
-            {
-                Type = "CaregiverComplianceExpired",
-                Description = $"Caregiver insurance expired on {caregiverProfile.InsuranceExpiry.Value:yyyy-MM-dd}",
-                Date = occurrenceDate,
-                CaregiverName = newSchedule.CaregiverName,
-                ClientName = newSchedule.ClientName,
-                Severity = "High"
-            });
-        }
-
-        return conflicts;
-    }
-
-    static List<ScheduleConflict> CheckHourLimits(NpgsqlConnection conn, NewScheduleRequest newSchedule, DateTime occurrenceDate)
-    {
-        var conflicts = new List<ScheduleConflict>();
-
-        // Calculate hours for this shift
-        var shiftHours = (newSchedule.EndTime - newSchedule.StartTime).TotalHours;
-
-        // Get caregiver's hour limits from database
-        var caregiverProfile = GetCaregiverProfile(conn, newSchedule.CaregiverName);
-
-        // Check daily limit
-        if (shiftHours > caregiverProfile.MaxDailyHours)
-        {
-            conflicts.Add(new ScheduleConflict
-            {
-                Type = "ExceedsDailyHourLimit",
-                Description = $"Shift duration ({shiftHours:F1}h) exceeds caregiver's daily limit ({caregiverProfile.MaxDailyHours}h)",
-                Date = occurrenceDate,
-                CaregiverName = newSchedule.CaregiverName,
-                ClientName = newSchedule.ClientName,
-                Severity = "Medium"
-            });
-        }
-
-        // Check weekly limit (simplified - would need to get all shifts for the week)
-        var weeklyHours = GetCaregiverWeeklyHours(conn, newSchedule.CaregiverName, occurrenceDate);
-        if (weeklyHours + shiftHours > caregiverProfile.MaxWeeklyHours)
-        {
-            conflicts.Add(new ScheduleConflict
-            {
-                Type = "ExceedsWeeklyHourLimit",
-                Description = $"Adding this shift would exceed weekly limit ({weeklyHours + shiftHours:F1}h > {caregiverProfile.MaxWeeklyHours}h)",
-                Date = occurrenceDate,
-                CaregiverName = newSchedule.CaregiverName,
-                ClientName = newSchedule.ClientName,
-                Severity = "Medium"
-            });
-        }
-
-        return conflicts;
-    }
-
-    static List<ScheduleConflict> CheckClientPreferences(NpgsqlConnection conn, NewScheduleRequest newSchedule, DateTime occurrenceDate)
-    {
-        var conflicts = new List<ScheduleConflict>();
-
-        // Get caregiver's not preferred clients from database
-        var caregiverProfile = GetCaregiverProfile(conn, newSchedule.CaregiverName);
-
-        if (caregiverProfile.NotPreferredClients.Contains(newSchedule.ClientName))
-        {
-            conflicts.Add(new ScheduleConflict
-            {
-                Type = "CaregiverNotPreferred",
-                Description = $"Caregiver {newSchedule.CaregiverName} is marked as not preferred for client {newSchedule.ClientName}",
-                Date = occurrenceDate,
-                CaregiverName = newSchedule.CaregiverName,
-                ClientName = newSchedule.ClientName,
-                Severity = "Low"
-            });
-        }
-
-        return conflicts;
-    }
-
-    // HELPER METHODS FOR CONFLICT DETECTION
-    static bool TimesOverlap(TimeSpan start1, TimeSpan end1, TimeSpan start2, TimeSpan end2)
-    {
-        return start1 < end2 && start2 < end1;
-    }
-
-    static double GetCaregiverWeeklyHours(NpgsqlConnection conn, string caregiverName, DateTime targetDate)
-    {
-        // Get the start of the week (Monday)
-        var startOfWeek = targetDate.AddDays(-(int)targetDate.DayOfWeek + 1);
-        var endOfWeek = startOfWeek.AddDays(6);
-
-        // This is a simplified implementation - in reality would query actual schedules
-        // For demo purposes, return a random number
-        var random = new Random(caregiverName.GetHashCode() + targetDate.DayOfYear);
-        return random.NextDouble() * 40; // Random hours between 0-40
-    }
-
-    static CaregiverConstraints GetCaregiverProfile(NpgsqlConnection conn, string caregiverName)
-    {
-        string sql = @"
-            SELECT 
-                c.caregiver_id,
-                c.caregiver_name,
-                cc.max_daily_hours,
-                cc.max_weekly_hours,
-                cc.license_expiry,
-                cc.insurance_expiry,
-                cc.certification_expiry
-            FROM caregiver c
-            LEFT JOIN caregiver_constraints cc ON c.caregiver_id = cc.caregiver_id AND cc.is_active = TRUE
-            WHERE c.caregiver_name = @caregiver_name AND c.is_active = TRUE;
-        ";
-
-        using var cmd = new NpgsqlCommand(sql, conn);
-        cmd.Parameters.AddWithValue("@caregiver_name", caregiverName);
-        using var reader = cmd.ExecuteReader();
-
-        if (reader.Read())
-        {
-            int caregiverId = reader.GetInt32(reader.GetOrdinal("caregiver_id"));
-            
-            var profile = new CaregiverConstraints
-            {
-                CaregiverName = reader.GetString(reader.GetOrdinal("caregiver_name")),
-                MaxDailyHours = reader.IsDBNull(reader.GetOrdinal("max_daily_hours")) ? 8 : reader.GetInt32(reader.GetOrdinal("max_daily_hours")),
-                MaxWeeklyHours = reader.IsDBNull(reader.GetOrdinal("max_weekly_hours")) ? 40 : reader.GetInt32(reader.GetOrdinal("max_weekly_hours")),
-                LicenseExpiry = reader.IsDBNull(reader.GetOrdinal("license_expiry")) ? null : reader.GetDateTime(reader.GetOrdinal("license_expiry")),
-                InsuranceExpiry = reader.IsDBNull(reader.GetOrdinal("insurance_expiry")) ? null : reader.GetDateTime(reader.GetOrdinal("insurance_expiry")),
-                CertificationExpiry = reader.IsDBNull(reader.GetOrdinal("certification_expiry")) ? null : reader.GetDateTime(reader.GetOrdinal("certification_expiry"))
-            };
-
-            reader.Close();
-
-            // Get unavailability periods
-            profile.UnavailablePeriods = GetCaregiverUnavailability(conn, caregiverId);
-            
-            // Get not preferred clients
-            profile.NotPreferredClients = GetNotPreferredClients(conn, caregiverId);
-
-            return profile;
-        }
-
-        // Return default if caregiver not found
-        return new CaregiverConstraints
-        {
-            CaregiverName = caregiverName,
-            MaxDailyHours = 8,
-            MaxWeeklyHours = 40,
-            UnavailablePeriods = new List<UnavailabilityPeriod>(),
-            NotPreferredClients = new List<string>()
-        };
-    }
-
-    static List<UnavailabilityPeriod> GetCaregiverUnavailability(NpgsqlConnection conn, int caregiverId)
-    {
-        var unavailabilityPeriods = new List<UnavailabilityPeriod>();
-        
-        string sql = @"
-            SELECT start_date, end_date, start_time, end_time, reason
-            FROM caregiver_unavailability 
-            WHERE caregiver_id = @caregiver_id 
-              AND is_approved = TRUE
-              AND end_date >= CURRENT_DATE
-            ORDER BY start_date;
-        ";
-
-        using var cmd = new NpgsqlCommand(sql, conn);
-        cmd.Parameters.AddWithValue("@caregiver_id", caregiverId);
-        using var reader = cmd.ExecuteReader();
-
-        while (reader.Read())
-        {
-            unavailabilityPeriods.Add(new UnavailabilityPeriod
-            {
-                StartDate = reader.GetDateTime(reader.GetOrdinal("start_date")),
-                EndDate = reader.GetDateTime(reader.GetOrdinal("end_date")),
-                StartTime = reader.IsDBNull(reader.GetOrdinal("start_time")) ? null : reader.GetTimeSpan(reader.GetOrdinal("start_time")),
-                EndTime = reader.IsDBNull(reader.GetOrdinal("end_time")) ? null : reader.GetTimeSpan(reader.GetOrdinal("end_time")),
-                Reason = reader.IsDBNull(reader.GetOrdinal("reason")) ? string.Empty : reader.GetString(reader.GetOrdinal("reason"))
-            });
-        }
-
-        return unavailabilityPeriods;
-    }
-
-    static List<string> GetNotPreferredClients(NpgsqlConnection conn, int caregiverId)
-    {
-        var notPreferredClients = new List<string>();
-        
-        string sql = @"
-            SELECT c.client_name
-            FROM caregiver_client_preferences ccp
-            JOIN client c ON ccp.client_id = c.client_id
-            WHERE ccp.caregiver_id = @caregiver_id 
-              AND ccp.preference_type = 'NOT_PREFERRED';
-        ";
-
-        using var cmd = new NpgsqlCommand(sql, conn);
-        cmd.Parameters.AddWithValue("@caregiver_id", caregiverId);
-        using var reader = cmd.ExecuteReader();
-
-        while (reader.Read())
-        {
-            notPreferredClients.Add(reader.GetString(reader.GetOrdinal("client_name")));
-        }
-
-        return notPreferredClients;
-    }
-
-    static List<UnavailabilityPeriod> GetCaregiverUnavailability(string caregiverName)
-    {
-        // This method is kept for backward compatibility with test methods
-        // In production, use GetCaregiverUnavailability(conn, caregiverId) instead
-        return caregiverName.ToLower() switch
-        {
-            "ravi" => new List<UnavailabilityPeriod>
-            {
-                new() { StartDate = new DateTime(2025, 11, 15), EndDate = new DateTime(2025, 11, 17), Reason = "Personal leave" }
-            },
-            _ => new List<UnavailabilityPeriod>()
-        };
-    }
-
-    // Test method for demo purposes - creates fake profile when no database connection
+      // Test method for demo purposes - creates fake profile when no database connection
     static CaregiverConstraints GetCaregiverProfileForTesting(string caregiverName)
     {
         return caregiverName.ToLower() switch
@@ -1608,57 +2136,6 @@ class Program
                             $"Rule: {reader.GetString(reader.GetOrdinal("recurrence_rule"))}");
         }
         Console.WriteLine();
-    }
-
-    static void ShowScheduleDetails(NpgsqlConnection conn, int scheduleId)
-    {
-        Console.WriteLine($"\n=== Schedule {scheduleId} Details ===");
-        
-        string sql = @"
-            SELECT s.*, c.client_name, sp.start_time, sp.end_time, cg.caregiver_name, sp.service_type, sp.recurrence_rule
-            FROM schedule s
-            JOIN schedule_pattern sp ON s.schedule_id = sp.schedule_id
-            JOIN client c ON s.client_id = c.client_id
-            JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
-            WHERE s.schedule_id = @id;
-        ";
-
-        using var cmd = new NpgsqlCommand(sql, conn);
-        cmd.Parameters.AddWithValue("@id", scheduleId);
-        using var reader = cmd.ExecuteReader();
-
-        if (reader.Read())
-        {
-            DateTime startDate = reader.GetDateTime(reader.GetOrdinal("start_date"));
-            DateTime endDate = reader.GetDateTime(reader.GetOrdinal("end_date"));
-            string rule = reader.GetString(reader.GetOrdinal("recurrence_rule"));
-            
-            Console.WriteLine($"Client: {reader.GetString(reader.GetOrdinal("client_name"))}");
-            Console.WriteLine($"Caregiver: {reader.GetString(reader.GetOrdinal("caregiver_name"))}");
-            string serviceType = reader.IsDBNull(reader.GetOrdinal("service_type")) ? "N/A" : reader.GetString(reader.GetOrdinal("service_type"));
-            Console.WriteLine($"Service: {serviceType}");
-            Console.WriteLine($"Time: {reader.GetTimeSpan(reader.GetOrdinal("start_time"))} - {reader.GetTimeSpan(reader.GetOrdinal("end_time"))}");
-            Console.WriteLine($"Period: {startDate:yyyy-MM-dd} to {endDate:yyyy-MM-dd}");
-            Console.WriteLine($"Recurrence: {rule}");
-
-            reader.Close();
-
-            // Show materialized occurrences
-            var dates = RecurrenceMaterializer.Materialize(startDate, endDate, rule);
-            Console.WriteLine("\nMaterialized Occurrences:");
-            foreach (var date in dates.Take(10)) // Show first 10
-            {
-                Console.WriteLine($"  - {date:yyyy-MM-dd} ({date.DayOfWeek})");
-            }
-            if (dates.Count > 10)
-            {
-                Console.WriteLine($"  ... and {dates.Count - 10} more occurrences");
-            }
-        }
-        else
-        {
-            Console.WriteLine("❌ Schedule not found.");
-        }
     }
 
     static void UpdateThisOnly(NpgsqlConnection conn, NpgsqlTransaction tran, int scheduleId, DateTime occurrenceDate,
@@ -1965,55 +2442,6 @@ class Program
         cmd.ExecuteNonQuery();
     }
 
-    static void UpdateSchedulePattern(NpgsqlConnection conn, NpgsqlTransaction tran, int scheduleId,
-        DateTime startDate, DateTime endDate, TimeSpan startTime, TimeSpan endTime,
-        string caregiverName, string? serviceType, string recurrenceRule)
-    {
-        // Get caregiver ID from name
-        int? caregiverId = GetCaregiverIdByName(conn, caregiverName);
-        if (!caregiverId.HasValue)
-        {
-            throw new Exception($"Caregiver '{caregiverName}' not found in database");
-        }
-
-        // Update schedule table
-        string updateScheduleSql = @"
-            UPDATE schedule 
-            SET start_date = @start_date, end_date = @end_date, modified_on = NOW()
-            WHERE schedule_id = @id;
-        ";
-
-        using (var cmd = new NpgsqlCommand(updateScheduleSql, conn, tran))
-        {
-            cmd.Parameters.AddWithValue("@id", scheduleId);
-            cmd.Parameters.AddWithValue("@start_date", startDate);
-            cmd.Parameters.AddWithValue("@end_date", endDate);
-            cmd.ExecuteNonQuery();
-        }
-
-        // Update schedule_pattern table
-        string updatePatternSql = @"
-            UPDATE schedule_pattern 
-            SET start_date = @start_date, end_date = @end_date, start_time = @start_time, 
-                end_time = @end_time, caregiver_id = @caregiver_id, service_type = @service_type,
-                recurrence_rule = @recurrence_rule
-            WHERE schedule_id = @id;
-        ";
-
-        using (var cmd = new NpgsqlCommand(updatePatternSql, conn, tran))
-        {
-            cmd.Parameters.AddWithValue("@id", scheduleId);
-            cmd.Parameters.AddWithValue("@start_date", startDate);
-            cmd.Parameters.AddWithValue("@end_date", endDate);
-            cmd.Parameters.AddWithValue("@start_time", startTime);
-            cmd.Parameters.AddWithValue("@end_time", endTime);
-            cmd.Parameters.AddWithValue("@caregiver_id", caregiverId.Value);
-            cmd.Parameters.AddWithValue("@service_type", serviceType ?? (object)DBNull.Value);
-            cmd.Parameters.AddWithValue("@recurrence_rule", recurrenceRule);
-            cmd.ExecuteNonQuery();
-        }
-    }
-
     // ========================================
     // SIMPLIFIED CONFLICT DETECTION ENGINE
     // ========================================
@@ -2229,6 +2657,75 @@ class Program
         }
         
         // STEP 3: Materialize patterns into shifts, sorted by date/time with week start calculation
+        // Helper: Load excluded dates from schedule_exceptions and shift_execution tables
+        private static HashSet<(int scheduleId, DateTime date)> LoadExcludedDates(
+            NpgsqlConnection conn,
+            DateTime rangeStart,
+            DateTime rangeEnd)
+        {
+            var excludedDates = new HashSet<(int scheduleId, DateTime date)>();
+            
+            // Load from schedule_exceptions (deleted occurrences) - if table exists
+            try
+            {
+                string exceptionsSql = @"
+                    SELECT schedule_id, occurrence_date
+                    FROM schedule_exceptions
+                    WHERE is_active = true
+                      AND occurrence_date BETWEEN @start_date AND @end_date;
+                ";
+                
+                using (var cmd = new NpgsqlCommand(exceptionsSql, conn))
+                {
+                    cmd.Parameters.AddWithValue("@start_date", rangeStart);
+                    cmd.Parameters.AddWithValue("@end_date", rangeEnd);
+                    
+                    using var reader = cmd.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        int scheduleId = reader.GetInt32(0);
+                        DateTime occurrenceDate = reader.GetDateTime(1);
+                        excludedDates.Add((scheduleId, occurrenceDate));
+                    }
+                }
+            }
+            catch (Npgsql.PostgresException ex) when (ex.SqlState == "42P01") // Table doesn't exist
+            {
+                Console.WriteLine("   ℹ️  schedule_exceptions table not found - skipping exception check");
+            }
+            
+            // Load from shift_execution (completed/approved shifts) - if table exists
+            try
+            {
+                string executionSql = @"
+                    SELECT schedule_id, shift_date
+                    FROM shift_execution
+                    WHERE status IN ('completed', 'no_show')
+                      AND shift_date BETWEEN @start_date AND @end_date;
+                ";
+                
+                using (var cmd = new NpgsqlCommand(executionSql, conn))
+                {
+                    cmd.Parameters.AddWithValue("@start_date", rangeStart);
+                    cmd.Parameters.AddWithValue("@end_date", rangeEnd);
+                    
+                    using var reader = cmd.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        int scheduleId = reader.GetInt32(0);
+                        DateTime shiftDate = reader.GetDateTime(1);
+                        excludedDates.Add((scheduleId, shiftDate));
+                    }
+                }
+            }
+            catch (Npgsql.PostgresException ex) when (ex.SqlState == "42P01") // Table doesn't exist
+            {
+                Console.WriteLine("   ℹ️  shift_execution table not found - skipping execution check");
+            }
+            
+            return excludedDates;
+        }
+
         public static List<MaterializedShift> MaterializeAndSortShifts(
             NpgsqlConnection conn,
             List<PatternData> patterns,
@@ -2245,6 +2742,13 @@ class Program
             Console.WriteLine($"🔄 Materializing patterns into shifts...");
             Console.WriteLine($"   📅 Task range: {rangeStart:yyyy-MM-dd} to {rangeEnd:yyyy-MM-dd}");
             Console.WriteLine($"   📅 Extended range (±{WEEKLY_THRESHOLD_DAYS} days): {extendedRangeStart:yyyy-MM-dd} to {extendedRangeEnd:yyyy-MM-dd}");
+            
+            // ⭐ Load excluded dates (exceptions + completed shifts)
+            var excludedDates = LoadExcludedDates(conn, extendedRangeStart, extendedRangeEnd);
+            if (excludedDates.Any())
+            {
+                Console.WriteLine($"   🚫 Loaded {excludedDates.Count} excluded dates (deleted occurrences + completed shifts)");
+            }
             
             // Get client names for each schedule
             var scheduleClientMap = new Dictionary<int, string>();
@@ -2288,6 +2792,13 @@ class Program
                     .Where(d => d >= extendedRangeStart && d <= extendedRangeEnd)
                     .ToList();
                 
+                // ⭐ Exclude dates from schedule_exceptions and shift_execution
+                var beforeExclusion = relevantOccurrences.Count;
+                relevantOccurrences = relevantOccurrences
+                    .Where(d => !excludedDates.Contains((pattern.ScheduleId, d)))
+                    .ToList();
+                var excludedCount = beforeExclusion - relevantOccurrences.Count;
+                
                 string clientName = scheduleClientMap.TryGetValue(pattern.ScheduleId, out var name) 
                     ? name 
                     : "Unknown";
@@ -2295,8 +2806,9 @@ class Program
                 // Debug output for first few patterns
                 if (patternCount <= 3)
                 {
+                    var exclusionNote = excludedCount > 0 ? $" ({excludedCount} excluded)" : "";
                     Console.WriteLine($"   📋 Pattern {pattern.PatternId} (Schedule {pattern.ScheduleId}): " +
-                                    $"Rule '{pattern.RecurrenceRule}' → {relevantOccurrences.Count} occurrences " +
+                                    $"Rule '{pattern.RecurrenceRule}' → {relevantOccurrences.Count} occurrences{exclusionNote} " +
                                     $"from {pattern.StartDate:yyyy-MM-dd} to {pattern.EndDate:yyyy-MM-dd}");
                 }
                 
@@ -2549,59 +3061,6 @@ class Program
             else
             {
                 Console.WriteLine($"   ✅ No time overlaps with existing shifts");
-            }
-            
-            return conflicts;
-        }
-        
-        private static List<ConflictResult> CheckShiftOverlaps(List<MaterializedShift> shifts)
-        {
-            var conflicts = new List<ConflictResult>();
-            
-            // Group by caregiver and date to check for overlaps
-            var groupedByCaregiverAndDate = shifts
-                .GroupBy(s => new { s.CaregiverId, s.Date })
-                .Where(g => g.Count() > 1);  // Only check dates with multiple shifts
-            
-            foreach (var group in groupedByCaregiverAndDate)
-            {
-                // Sort shifts by start time for this caregiver on this date
-                var dailyShifts = group.OrderBy(s => s.StartTime).ToList();
-                
-                // Compare each shift with all subsequent shifts on the same day
-                for (int i = 0; i < dailyShifts.Count; i++)
-                {
-                    var currentShift = dailyShifts[i];
-                    
-                    for (int j = i + 1; j < dailyShifts.Count; j++)
-                    {
-                        var otherShift = dailyShifts[j];
-                        
-                        // Check for overlap or adjacent times (no gap allowed)
-                        // Overlap: current ends after other starts
-                        // Adjacent: current ends exactly when other starts (e.g., 9:00-9:00)
-                        if (currentShift.EndTime >= otherShift.StartTime)
-                        {
-                            string conflictType = currentShift.EndTime == otherShift.StartTime 
-                                ? "adjacent (no break)" 
-                                : "overlapping";
-                            
-                            conflicts.Add(new ConflictResult
-                            {
-                                Type = ConflictType.ScheduleOverlap,
-                                Description = $"Caregiver {currentShift.CaregiverName} has {conflictType} shifts on {currentShift.Date:yyyy-MM-dd}: " +
-                                            $"Shift 1: {currentShift.StartTime:hh\\:mm}-{currentShift.EndTime:hh\\:mm} " +
-                                            $"(Schedule {currentShift.ScheduleId}, Client: {currentShift.ClientName}), " +
-                                            $"Shift 2: {otherShift.StartTime:hh\\:mm}-{otherShift.EndTime:hh\\:mm} " +
-                                            $"(Schedule {otherShift.ScheduleId}, Client: {otherShift.ClientName})",
-                                AffectedDate = currentShift.Date,
-                                CaregiverName = currentShift.CaregiverName,
-                                ClientName = currentShift.ClientName,
-                                Severity = "High"
-                            });
-                        }
-                    }
-                }
             }
             
             return conflicts;
@@ -2913,860 +3372,6 @@ class Program
             }
             
             return conflicts;
-        }
-    }
-
-    // ========================================
-    // LEGACY CONFLICT DETECTION SYSTEM
-    // ========================================
-    public static class ConflictDetectionEngine
-    {
-        private static BatchScheduleInfo LoadBatchScheduleInfo(NpgsqlConnection conn, ScheduleInfo schedule, UpdateRequest request)
-        {
-            var batchInfo = new BatchScheduleInfo { CaregiverName = schedule.CaregiverName };
-
-            // Calculate 7-day window around affected dates
-            var affectedDates = GetAffectedDates(schedule, request);
-            batchInfo.WindowStart = affectedDates.Min().AddDays(-7);
-            batchInfo.WindowEnd = affectedDates.Max().AddDays(7);
-
-            string sql = @"
-            WITH schedule_window AS (
-                SELECT s.schedule_id, c.client_name, cg.caregiver_name,
-                       s.start_date, s.end_date, sp.start_time, sp.end_time,
-                       sp.recurrence_rule, sp.service_type
-                FROM schedule s
-                JOIN schedule_pattern sp ON s.schedule_id = sp.schedule_id
-                JOIN client c ON s.client_id = c.client_id
-                JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
-                WHERE cg.caregiver_name = @caregiver_name
-                  AND s.end_date >= @window_start 
-                  AND s.start_date <= @window_end
-                  AND s.schedule_id != @exclude_schedule_id
-            ),
-            caregiver_data AS (
-                SELECT c.caregiver_id, c.caregiver_name,
-                       cc.max_daily_hours, cc.max_weekly_hours,
-                       cc.license_expiry, cc.insurance_expiry, cc.certification_expiry
-                FROM caregiver c
-                LEFT JOIN caregiver_constraints cc ON c.caregiver_id = cc.caregiver_id 
-                    AND cc.is_active = true
-                WHERE c.caregiver_name = @caregiver_name
-            ),
-            client_auth AS (
-                SELECT ca.client_id, c.client_name,
-                       ca.max_weekly_hours, ca.max_daily_hours,
-                       ca.authorization_start, ca.authorization_end,
-                       ca.total_authorized_hours
-                FROM client_authorization ca
-                JOIN client c ON ca.client_id = c.client_id
-                WHERE ca.is_active = true
-                  AND ca.authorization_end >= @window_start
-            ),
-            unavailability AS (
-                SELECT cu.start_date, cu.end_date, cu.start_time, cu.end_time, cu.reason
-                FROM caregiver_unavailability cu
-                JOIN caregiver c ON cu.caregiver_id = c.caregiver_id
-                WHERE c.caregiver_name = @caregiver_name
-                  AND cu.is_approved = true
-                  AND cu.end_date >= @window_start
-                  AND cu.start_date <= @window_end
-            )
-            SELECT *
-            FROM schedule_window, caregiver_data, client_auth, unavailability;
-        ";
-
-            using var cmd = new NpgsqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@caregiver_name", schedule.CaregiverName);
-            cmd.Parameters.AddWithValue("@window_start", batchInfo.WindowStart);
-            cmd.Parameters.AddWithValue("@window_end", batchInfo.WindowEnd);
-            cmd.Parameters.AddWithValue("@exclude_schedule_id", schedule.ScheduleId);
-
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                // Load nearby schedules
-                batchInfo.NearbySchedules.Add(new ScheduleInfo
-                {
-                    ScheduleId = reader.GetInt32(reader.GetOrdinal("schedule_id")),
-                    ClientName = reader.GetString(reader.GetOrdinal("client_name")),
-                    CaregiverName = reader.GetString(reader.GetOrdinal("caregiver_name")),
-                    StartDate = reader.GetDateTime(reader.GetOrdinal("start_date")),
-                    EndDate = reader.GetDateTime(reader.GetOrdinal("end_date")),
-                    StartTime = reader.GetTimeSpan(reader.GetOrdinal("start_time")),
-                    EndTime = reader.GetTimeSpan(reader.GetOrdinal("end_time")),
-                    RecurrenceRule = reader.GetString(reader.GetOrdinal("recurrence_rule")),
-                    ServiceType = reader.IsDBNull(reader.GetOrdinal("service_type")) ? null : 
-                                reader.GetString(reader.GetOrdinal("service_type"))
-                });
-
-                // Set caregiver constraints (if not already set)
-                if (batchInfo.CaregiverConstraints.CaregiverName == string.Empty)
-                {
-                    batchInfo.CaregiverConstraints = new CaregiverConstraints
-                    {
-                        CaregiverName = reader.GetString(reader.GetOrdinal("caregiver_name")),
-                        MaxDailyHours = reader.IsDBNull(reader.GetOrdinal("max_daily_hours")) ? 16 : 
-                                       reader.GetInt32(reader.GetOrdinal("max_daily_hours")),
-                        MaxWeeklyHours = reader.IsDBNull(reader.GetOrdinal("max_weekly_hours")) ? 60 : 
-                                        reader.GetInt32(reader.GetOrdinal("max_weekly_hours")),
-                        LicenseExpiry = reader.IsDBNull(reader.GetOrdinal("license_expiry")) ? null : 
-                                       reader.GetDateTime(reader.GetOrdinal("license_expiry")),
-                        InsuranceExpiry = reader.IsDBNull(reader.GetOrdinal("insurance_expiry")) ? null : 
-                                         reader.GetDateTime(reader.GetOrdinal("insurance_expiry")),
-                        CertificationExpiry = reader.IsDBNull(reader.GetOrdinal("certification_expiry")) ? null : 
-                                        reader.GetDateTime(reader.GetOrdinal("certification_expiry"))
-                    };
-                }
-
-                // Add client authorizations (if not already present)
-                var clientAuth = new ClientAuthorization
-                {
-                    ClientName = reader.GetString(reader.GetOrdinal("client_name")),
-                    MaxWeeklyHours = reader.IsDBNull(reader.GetOrdinal("max_weekly_hours")) ? 168 : 
-                                    reader.GetInt32(reader.GetOrdinal("max_weekly_hours")),
-                    MaxDailyHours = reader.IsDBNull(reader.GetOrdinal("max_daily_hours")) ? 24 : 
-                                   reader.GetInt32(reader.GetOrdinal("max_daily_hours")),
-                    TotalAuthorizedHours = reader.IsDBNull(reader.GetOrdinal("total_authorized_hours")) ? 0 : 
-                                         reader.GetInt32(reader.GetOrdinal("total_authorized_hours")),
-                    AuthorizationStart = reader.IsDBNull(reader.GetOrdinal("authorization_start")) ? DateTime.MinValue : 
-                                       reader.GetDateTime(reader.GetOrdinal("authorization_start")),
-                    AuthorizationEnd = reader.IsDBNull(reader.GetOrdinal("authorization_end")) ? DateTime.MaxValue : 
-                                     reader.GetDateTime(reader.GetOrdinal("authorization_end"))
-                };
-
-                if (!batchInfo.ClientAuthorizations.Any(ca => ca.ClientName == clientAuth.ClientName))
-                {
-                    batchInfo.ClientAuthorizations.Add(clientAuth);
-                }
-            }
-
-            return batchInfo;
-        }
-
-        public static List<ConflictResult> DetectAllConflicts(NpgsqlConnection conn, UpdateRequest request)
-        {
-            var stopwatch = Stopwatch.StartNew();
-            var initialMemory = GC.GetTotalMemory(false);
-            var conflicts = new List<ConflictResult>();
-
-            // Get affected schedule info
-            var scheduleInfo = GetScheduleInfo(conn, request.ScheduleId);
-            if (scheduleInfo == null)
-            {
-                conflicts.Add(new ConflictResult
-                {
-                    Type = ConflictType.ScheduleOverlap,
-                    Description = "Schedule not found",
-                    Severity = "High"
-                });
-                return conflicts;
-            }
-
-            // Simulate the update to get new schedule details
-            var updatedSchedule = SimulateUpdate(scheduleInfo, request);
-            
-            // Load all batch data at once
-            var batchInfo = LoadBatchScheduleInfo(conn, updatedSchedule, request);
-            
-            // Get affected dates for materialization
-            var affectedDates = GetAffectedDates(updatedSchedule, request);
-            Console.WriteLine($"🔍 Checking conflicts for {affectedDates.Count} dates in window {batchInfo.WindowStart:yyyy-MM-dd} to {batchInfo.WindowEnd:yyyy-MM-dd}");
-
-            // Run all conflict checks using batch data
-            foreach (var date in affectedDates)
-            {
-                // Check for schedule overlaps
-                var dateOverlaps = batchInfo.NearbySchedules
-                    .Where(s => s.StartDate <= date && s.EndDate >= date)
-                    .Where(s => TimesOverlap(updatedSchedule.StartTime, updatedSchedule.EndTime, s.StartTime, s.EndTime));
-                
-                foreach (var overlap in dateOverlaps)
-                {
-                    conflicts.Add(new ConflictResult
-                    {
-                        Type = ConflictType.ScheduleOverlap,
-                        Description = $"Schedule overlaps with {overlap.ClientName} ({overlap.StartTime:hh\\:mm}-{overlap.EndTime:hh\\:mm})",
-                        AffectedDate = date,
-                        CaregiverName = updatedSchedule.CaregiverName,
-                        ClientName = overlap.ClientName,
-                        Severity = "High"
-                    });
-                }
-
-                // Check hours and other constraints
-                CheckDailyHourLimits(updatedSchedule, date, batchInfo, conflicts);
-                CheckWeeklyHourLimits(updatedSchedule, date, batchInfo, conflicts);
-                CheckComplianceStatus(updatedSchedule, date, batchInfo.CaregiverConstraints, conflicts);
-                CheckClientAuthorization(updatedSchedule, date, batchInfo.ClientAuthorizations, conflicts);
-            }
-
-            // Calculate performance metrics
-            stopwatch.Stop();
-            var finalMemory = GC.GetTotalMemory(false);
-            var metrics = new PerformanceMetrics
-            {
-                ExecutionTimeMs = stopwatch.ElapsedMilliseconds,
-                MemoryUsedBytes = Math.Max(0, finalMemory - initialMemory),
-                TotalOccurrencesChecked = affectedDates.Count,
-                ConflictsFound = conflicts.Count,
-                PhaseDescription = "Batch Conflict Detection"
-            };
-            
-            metrics.PrintMetrics();
-            return conflicts;
-        }
-
-        private static ScheduleInfo GetScheduleInfo(NpgsqlConnection conn, int scheduleId)
-        {
-            string sql = @"
-                SELECT s.schedule_id, c.client_name, cg.caregiver_name, s.start_date, s.end_date,
-                       sp.start_time, sp.end_time, sp.recurrence_rule, sp.service_type
-                FROM schedule s
-                JOIN schedule_pattern sp ON s.schedule_id = sp.schedule_id
-                JOIN client c ON s.client_id = c.client_id
-                JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
-                WHERE s.schedule_id = @id;
-            ";
-
-            using var cmd = new NpgsqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@id", scheduleId);
-            using var reader = cmd.ExecuteReader();
-
-            if (reader.Read())
-            {
-                return new ScheduleInfo
-                {
-                    ScheduleId = reader.GetInt32(reader.GetOrdinal("schedule_id")),
-                    ClientName = reader.GetString(reader.GetOrdinal("client_name")),
-                    CaregiverName = reader.GetString(reader.GetOrdinal("caregiver_name")),
-                    StartDate = reader.GetDateTime(reader.GetOrdinal("start_date")),
-                    EndDate = reader.GetDateTime(reader.GetOrdinal("end_date")),
-                    StartTime = reader.GetTimeSpan(reader.GetOrdinal("start_time")),
-                    EndTime = reader.GetTimeSpan(reader.GetOrdinal("end_time")),
-                    RecurrenceRule = reader.GetString(reader.GetOrdinal("recurrence_rule")),
-                    ServiceType = reader.IsDBNull(reader.GetOrdinal("service_type")) ? null : reader.GetString(reader.GetOrdinal("service_type"))
-                };
-            }
-
-            return null;
-        }
-
-        private static ScheduleInfo SimulateUpdate(ScheduleInfo original, UpdateRequest request)
-        {
-            return new ScheduleInfo
-            {
-                ScheduleId = original.ScheduleId,
-                ClientName = original.ClientName,
-                CaregiverName = request.NewCaregiverName ?? original.CaregiverName,
-                StartDate = original.StartDate,
-                EndDate = original.EndDate,
-                StartTime = request.NewStartTime ?? original.StartTime,
-                EndTime = request.NewEndTime ?? original.EndTime,
-                RecurrenceRule = original.RecurrenceRule,
-                ServiceType = request.NewServiceType ?? original.ServiceType
-            };
-        }
-
-        private static List<ConflictResult> CheckScheduleOverlaps(NpgsqlConnection conn, ScheduleInfo updatedSchedule, UpdateRequest request)
-        {
-            var conflicts = new List<ConflictResult>();
-            
-            // Get materialized dates for the updated schedule
-            var affectedDates = GetAffectedDates(updatedSchedule, request);
-            
-            foreach (var date in affectedDates)
-            {
-                // Check for overlapping schedules on this date
-                var overlaps = FindOverlappingSchedules(conn, updatedSchedule.CaregiverName, 
-                    date, updatedSchedule.StartTime, updatedSchedule.EndTime, updatedSchedule.ScheduleId);
-                
-                foreach (var overlap in overlaps)
-                {
-                    conflicts.Add(new ConflictResult
-                    {
-                        Type = ConflictType.ScheduleOverlap,
-                        Description = $"Caregiver {updatedSchedule.CaregiverName} has overlapping schedule with client {overlap.ClientName} from {overlap.StartTime:hh\\:mm} to {overlap.EndTime:hh\\:mm}",
-                        AffectedDate = date,
-                        CaregiverName = updatedSchedule.CaregiverName,
-                        ClientName = overlap.ClientName,
-                        Severity = "High"
-                    });
-                }
-            }
-            
-            return conflicts;
-        }
-
-        private static List<DateTime> GetAffectedDates(ScheduleInfo schedule, UpdateRequest request)
-        {
-            var allDates = RecurrenceMaterializer.Materialize(schedule.StartDate, schedule.EndDate, schedule.RecurrenceRule);
-            
-            switch (request.UpdateType)
-            {
-                case 1: // This Only
-                    return allDates.Where(d => d.Date == request.OccurrenceDate.Date).ToList();
-                case 2: // This and Forward
-                    return allDates.Where(d => d >= request.OccurrenceDate).ToList();
-                case 3: // All
-                default:
-                    return allDates;
-            }
-        }
-
-        private static List<ScheduleInfo> FindOverlappingSchedules(NpgsqlConnection conn, string caregiverName, 
-            DateTime date, TimeSpan startTime, TimeSpan endTime, int excludeScheduleId)
-        {
-            var overlapping = new List<ScheduleInfo>();
-            
-            string sql = @"
-                SELECT s.schedule_id, c.client_name, cg.caregiver_name, s.start_date, s.end_date,
-                       sp.start_time, sp.end_time, sp.recurrence_rule
-                FROM schedule s
-                JOIN schedule_pattern sp ON s.schedule_id = sp.schedule_id
-                JOIN client c ON s.client_id = c.client_id
-                JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
-                WHERE cg.caregiver_name = @caregiver_name
-                  AND s.schedule_id != @exclude_id
-                  AND s.start_date <= @check_date
-                  AND s.end_date >= @check_date;
-            ";
-
-            using var cmd = new NpgsqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@caregiver_name", caregiverName);
-            cmd.Parameters.AddWithValue("@exclude_id", excludeScheduleId);
-            cmd.Parameters.AddWithValue("@check_date", date);
-
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                var existingSchedule = new ScheduleInfo
-                {
-                    ScheduleId = reader.GetInt32(reader.GetOrdinal("schedule_id")),
-                    ClientName = reader.GetString(reader.GetOrdinal("client_name")),
-                    CaregiverName = reader.GetString(reader.GetOrdinal("caregiver_name")),
-                    StartDate = reader.GetDateTime(reader.GetOrdinal("start_date")),
-                    EndDate = reader.GetDateTime(reader.GetOrdinal("end_date")),
-                    StartTime = reader.GetTimeSpan(reader.GetOrdinal("start_time")),
-                    EndTime = reader.GetTimeSpan(reader.GetOrdinal("end_time")),
-                    RecurrenceRule = reader.GetString(reader.GetOrdinal("recurrence_rule"))
-                };
-
-                // Check if this schedule actually occurs on the specified date
-                var existingDates = RecurrenceMaterializer.Materialize(
-                    existingSchedule.StartDate, existingSchedule.EndDate, existingSchedule.RecurrenceRule);
-                
-                if (existingDates.Any(d => d.Date == date.Date))
-                {
-                    // Check for time overlap
-                    if (TimePeriodsOverlap(startTime, endTime, existingSchedule.StartTime, existingSchedule.EndTime))
-                    {
-                        overlapping.Add(existingSchedule);
-                    }
-                }
-            }
-
-            return overlapping;
-        }
-
-        private static bool TimePeriodsOverlap(TimeSpan start1, TimeSpan end1, TimeSpan start2, TimeSpan end2)
-        {
-            return start1 < end2 && start2 < end1;
-        }
-
-        private static double GetCaregiverWeeklyHours(NpgsqlConnection conn, string caregiverName, DateTime targetDate)
-        {
-            // Get the start of the week (Monday)
-            var startOfWeek = targetDate.AddDays(-(int)targetDate.DayOfWeek + 1);
-            var endOfWeek = startOfWeek.AddDays(6);
-
-            // This is a simplified implementation - in reality would query actual schedules
-            // For demo purposes, return a random number
-            var random = new Random(caregiverName.GetHashCode() + targetDate.DayOfYear);
-            return random.NextDouble() * 40; // Random hours between 0-40
-        }
-
-        private static CaregiverConstraints GetCaregiverProfile(NpgsqlConnection conn, string caregiverName)
-        {
-            string sql = @"
-            SELECT 
-                c.caregiver_id,
-                c.caregiver_name,
-                cc.max_daily_hours,
-                cc.max_weekly_hours,
-                cc.license_expiry,
-                cc.insurance_expiry,
-                cc.certification_expiry
-            FROM caregiver c
-            LEFT JOIN caregiver_constraints cc ON c.caregiver_id = cc.caregiver_id AND cc.is_active = TRUE
-            WHERE c.caregiver_name = @caregiver_name AND c.is_active = TRUE;
-        ";
-
-            using var cmd = new NpgsqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@caregiver_name", caregiverName);
-            using var reader = cmd.ExecuteReader();
-
-            if (reader.Read())
-            {
-                int caregiverId = reader.GetInt32(reader.GetOrdinal("caregiver_id"));
-                
-                var profile = new CaregiverConstraints
-                {
-                    CaregiverName = reader.GetString(reader.GetOrdinal("caregiver_name")),
-                    MaxDailyHours = reader.IsDBNull(reader.GetOrdinal("max_daily_hours")) ? 8 : reader.GetInt32(reader.GetOrdinal("max_daily_hours")),
-                    MaxWeeklyHours = reader.IsDBNull(reader.GetOrdinal("max_weekly_hours")) ? 40 : reader.GetInt32(reader.GetOrdinal("max_weekly_hours")),
-                    LicenseExpiry = reader.IsDBNull(reader.GetOrdinal("license_expiry")) ? null : reader.GetDateTime(reader.GetOrdinal("license_expiry")),
-                    InsuranceExpiry = reader.IsDBNull(reader.GetOrdinal("insurance_expiry")) ? null : reader.GetDateTime(reader.GetOrdinal("insurance_expiry")),
-                    CertificationExpiry = reader.IsDBNull(reader.GetOrdinal("certification_expiry")) ? null : reader.GetDateTime(reader.GetOrdinal("certification_expiry"))
-                };
-
-                reader.Close();
-
-                // Get unavailability periods
-                profile.UnavailablePeriods = GetCaregiverUnavailability(conn, caregiverId);
-                
-                // Get not preferred clients
-                profile.NotPreferredClients = GetNotPreferredClients(conn, caregiverId);
-
-                return profile;
-            }
-
-            // Return default if caregiver not found
-            return new CaregiverConstraints
-            {
-                CaregiverName = caregiverName,
-                MaxDailyHours = 8,
-                MaxWeeklyHours = 40,
-                UnavailablePeriods = new List<UnavailabilityPeriod>(),
-                NotPreferredClients = new List<string>()
-            };
-        }
-
-        static List<UnavailabilityPeriod> GetCaregiverUnavailability(NpgsqlConnection conn, int caregiverId)
-        {
-            var unavailabilityPeriods = new List<UnavailabilityPeriod>();
-            
-            string sql = @"
-                SELECT start_date, end_date, start_time, end_time, reason
-                FROM caregiver_unavailability 
-                WHERE caregiver_id = @caregiver_id 
-                  AND is_approved = TRUE
-                  AND end_date >= CURRENT_DATE
-                ORDER BY start_date;
-            ";
-
-            using var cmd = new NpgsqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@caregiver_id", caregiverId);
-            using var reader = cmd.ExecuteReader();
-
-            while (reader.Read())
-            {
-                unavailabilityPeriods.Add(new UnavailabilityPeriod
-                {
-                    StartDate = reader.GetDateTime(reader.GetOrdinal("start_date")),
-                    EndDate = reader.GetDateTime(reader.GetOrdinal("end_date")),
-                    StartTime = reader.IsDBNull(reader.GetOrdinal("start_time")) ? null : reader.GetTimeSpan(reader.GetOrdinal("start_time")),
-                    EndTime = reader.IsDBNull(reader.GetOrdinal("end_time")) ? null : reader.GetTimeSpan(reader.GetOrdinal("end_time")),
-                    Reason = reader.IsDBNull(reader.GetOrdinal("reason")) ? string.Empty : reader.GetString(reader.GetOrdinal("reason"))
-                });
-            }
-
-            return unavailabilityPeriods;
-        }
-
-        static List<string> GetNotPreferredClients(NpgsqlConnection conn, int caregiverId)
-        {
-            var notPreferredClients = new List<string>();
-            
-            string sql = @"
-                SELECT c.client_name
-                FROM caregiver_client_preferences ccp
-                JOIN client c ON ccp.client_id = c.client_id
-                WHERE ccp.caregiver_id = @caregiver_id 
-                  AND ccp.preference_type = 'NOT_PREFERRED';
-            ";
-
-            using var cmd = new NpgsqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@caregiver_id", caregiverId);
-            using var reader = cmd.ExecuteReader();
-
-            while (reader.Read())
-            {
-                notPreferredClients.Add(reader.GetString(reader.GetOrdinal("client_name")));
-            }
-
-            return notPreferredClients;
-        }
-
-        static List<UnavailabilityPeriod> GetCaregiverUnavailability(string caregiverName)
-        {
-            // This method is kept for backward compatibility with test methods
-            // In production, use GetCaregiverUnavailability(conn, caregiverId) instead
-            return caregiverName.ToLower() switch
-            {
-                "ravi" => new List<UnavailabilityPeriod>
-                {
-                    new() { StartDate = new DateTime(2025, 11, 15), EndDate = new DateTime(2025, 11, 17), Reason = "Personal leave" }
-                },
-                _ => new List<UnavailabilityPeriod>()
-            };
-        }
-
-        // Test method for demo purposes - creates fake profile when no database connection
-        static CaregiverConstraints GetCaregiverProfileForTesting(string caregiverName)
-        {
-            return caregiverName.ToLower() switch
-            {
-                "ravi" => new CaregiverConstraints
-                {
-                    CaregiverName = "ravi",
-                    MaxDailyHours = 12,
-                    MaxWeeklyHours = 50,
-                    LicenseExpiry = new DateTime(2025, 12, 31),
-                    InsuranceExpiry = new DateTime(2026, 6, 30),
-                    UnavailablePeriods = new List<UnavailabilityPeriod>
-                    {
-                        new() { StartDate = new DateTime(2025, 11, 15), EndDate = new DateTime(2025, 11, 17), Reason = "Personal leave" }
-                    },
-                    NotPreferredClients = new List<string> { "difficult_client" }
-                },
-                "alice" => new CaregiverConstraints
-                {
-                    CaregiverName = "alice",
-                    MaxDailyHours = 10,
-                    MaxWeeklyHours = 40,
-                    LicenseExpiry = new DateTime(2025, 11, 5), // Expired!
-                    InsuranceExpiry = new DateTime(2026, 3, 15),
-                    UnavailablePeriods = new List<UnavailabilityPeriod>(),
-                    NotPreferredClients = new List<string>()
-                },
-                _ => new CaregiverConstraints
-                {
-                    CaregiverName = caregiverName,
-                    MaxDailyHours = 8,
-                    MaxWeeklyHours = 40,
-                    LicenseExpiry = new DateTime(2026, 12, 31),
-                    InsuranceExpiry = new DateTime(2026, 12, 31),
-                    UnavailablePeriods = new List<UnavailabilityPeriod>(),
-                    NotPreferredClients = new List<string>()
-                }
-            };
-        }
-
-        // DEBUG AND TEST METHODS
-        static void DebugTestMethod()
-        {
-            Console.WriteLine("\n=== Debug Test Method ===");
-            Console.WriteLine("🔧 Testing conflict detection logic...");
-
-            // Test sample data
-            var testSchedule = new NewScheduleRequest
-            {
-                ClientName = "Test Client",
-                CaregiverName = "alice", // This caregiver has expired license
-                StartDate = new DateTime(2025, 11, 10),
-                EndDate = new DateTime(2025, 11, 15),
-                StartTime = new TimeSpan(8, 0, 0),
-                EndTime = new TimeSpan(20, 0, 0), // 12-hour shift
-                RecurrenceRule = "2 1 0", // Daily
-                ServiceType = "Physical Therapy"
-            };
-
-            Console.WriteLine($"Testing schedule for: {testSchedule.CaregiverName}");
-            Console.WriteLine($"Client: {testSchedule.ClientName}");
-            Console.WriteLine($"Period: {testSchedule.StartDate:yyyy-MM-dd} to {testSchedule.EndDate:yyyy-MM-dd}");
-            Console.WriteLine($"Time: {testSchedule.StartTime:hh\\:mm} - {testSchedule.EndTime:hh\\:mm}");
-            Console.WriteLine($"Rule: {testSchedule.RecurrenceRule}");
-
-            // Test materialization
-            var occurrences = RecurrenceMaterializer.Materialize(
-                testSchedule.StartDate, 
-                testSchedule.EndDate, 
-                testSchedule.RecurrenceRule);
-
-            Console.WriteLine($"📅 Materialized {occurrences.Count} occurrences:");
-            foreach (var date in occurrences)
-            {
-                Console.WriteLine($"  - {date:yyyy-MM-dd} ({date.DayOfWeek})");
-            }
-
-            // Test conflict detection without database
-            var conflicts = TestConflictDetection(testSchedule);
-            
-            if (conflicts.Any())
-            {
-                Console.WriteLine($"\n⚠️ Found {conflicts.Count} conflicts:");
-                foreach (var conflict in conflicts.OrderBy(c => c.Date).ThenBy(c => c.Severity))
-                {
-                    string severityIcon = conflict.Severity switch
-                    {
-                        "Critical" => "🔴",
-                        "High" => "🟠", 
-                        "Medium" => "🟡",
-                        "Low" => "🟢",
-                        _ => "⚪"
-                    };
-                    Console.WriteLine($"  {severityIcon} [{conflict.Type}] {conflict.Description} ({conflict.Date:MM-dd})");
-                }
-            }
-            else
-            {
-                Console.WriteLine("\n✅ No conflicts detected.");
-            }
-
-            Console.WriteLine("\n🔧 Debug test completed.");
-        }
-
-        static void TestInsertScheduleFlow()
-        {
-            Console.WriteLine("\n=== Test Insert Schedule Flow (No Database) ===");
-            Console.WriteLine("This is a demo mode for testing conflict detection logic.");
-            
-            // Simulate user input
-            Console.Write("Enter client name: ");
-            string clientName = Console.ReadLine() ?? "Test Client";
-
-            Console.Write("Enter caregiver name (try 'alice' for expired license or 'ravi' for unavailability): ");
-            string caregiverName = Console.ReadLine() ?? "alice";
-
-            Console.Write("Enter start date (yyyy-MM-dd): ");
-            DateTime startDate = DateTime.TryParse(Console.ReadLine(), out var sd) ? sd : new DateTime(2025, 11, 10);
-
-            Console.Write("Enter end date (yyyy-MM-dd): ");
-            DateTime endDate = DateTime.TryParse(Console.ReadLine(), out var ed) ? ed : new DateTime(2025, 11, 15);
-
-            Console.Write("Enter start time (HH:mm): ");
-            TimeSpan startTime = TimeSpan.TryParse(Console.ReadLine(), out var st) ? st : new TimeSpan(8, 0, 0);
-
-            Console.Write("Enter end time (HH:mm): ");
-            TimeSpan endTime = TimeSpan.TryParse(Console.ReadLine(), out var et) ? et : new TimeSpan(20, 0, 0);
-
-            Console.Write("Enter recurrence rule (e.g., '2 1 0'): ");
-            string recurrenceRule = Console.ReadLine() ?? "2 1 0";
-
-            var testSchedule = new NewScheduleRequest
-            {
-                ClientName = clientName,
-                CaregiverName = caregiverName,
-                StartDate = startDate,
-                EndDate = endDate,
-                StartTime = startTime,
-                EndTime = endTime,
-                RecurrenceRule = recurrenceRule,
-                ServiceType = "Test Service"
-            };
-
-            Console.WriteLine("\n🔍 Checking for conflicts...");
-            var conflicts = TestConflictDetection(testSchedule);
-
-            if (conflicts.Any())
-            {
-                Console.WriteLine($"\n⚠️ Found {conflicts.Count} potential conflicts:");
-                Console.WriteLine(new string('=', 60));
-
-                var conflictsByDate = conflicts.GroupBy(c => c.Date.Date).OrderBy(g => g.Key);
-
-                foreach (var dateGroup in conflictsByDate)
-                {
-                    Console.WriteLine($"\n📅 {dateGroup.Key:yyyy-MM-dd} ({dateGroup.Key.DayOfWeek}):");
-                    foreach (var conflict in dateGroup.OrderBy(c => c.Severity))
-                    {
-                        string severityIcon = conflict.Severity switch
-                        {
-                            "Critical" => "🔴",
-                            "High" => "🟠",
-                            "Medium" => "🟡",
-                            "Low" => "🟢",
-                            _ => "⚪"
-                        };
-                        Console.WriteLine($"  {severityIcon} [{conflict.Type}] {conflict.Description}");
-                    }
-                }
-
-                Console.WriteLine(new string('=', 60));
-                Console.WriteLine("In a real scenario, you would choose to ignore or cancel here.");
-            }
-            else
-            {
-                Console.WriteLine("✅ No conflicts detected.");
-            }
-
-            Console.WriteLine("\n✅ Test completed successfully!");
-        }
-
-        static List<ScheduleConflict> TestConflictDetection(NewScheduleRequest newSchedule)
-        {
-            var conflicts = new List<ScheduleConflict>();
-
-            // Materialize the schedule
-            var occurrences = RecurrenceMaterializer.Materialize(
-                newSchedule.StartDate,
-                newSchedule.EndDate, 
-                newSchedule.RecurrenceRule);
-
-            foreach (var occurrenceDate in occurrences)
-            {
-                // Test compliance conflicts
-                var caregiverProfile = GetCaregiverProfileForTesting(newSchedule.CaregiverName);
-
-                if (caregiverProfile.LicenseExpiry.HasValue && occurrenceDate > caregiverProfile.LicenseExpiry.Value)
-                {
-                    conflicts.Add(new ScheduleConflict
-                    {
-                        Type = "CaregiverComplianceExpired",
-                        Description = $"License expired on {caregiverProfile.LicenseExpiry.Value:yyyy-MM-dd}",
-                        Date = occurrenceDate,
-                        CaregiverName = newSchedule.CaregiverName,
-                        ClientName = newSchedule.ClientName,
-                        Severity = "Critical"
-                    });
-                }
-
-                // Test hour limits
-                var shiftHours = (newSchedule.EndTime - newSchedule.StartTime).TotalHours;
-                if (shiftHours > caregiverProfile.MaxDailyHours)
-                {
-                    conflicts.Add(new ScheduleConflict
-                    {
-                        Type = "ExceedsDailyHourLimit",
-                        Description = $"Shift duration ({shiftHours:F1}h) exceeds daily limit ({caregiverProfile.MaxDailyHours}h)",
-                        Date = occurrenceDate,
-                        CaregiverName = newSchedule.CaregiverName,
-                        ClientName = newSchedule.ClientName,
-                        Severity = "Medium"
-                    });
-                }
-
-                // Test unavailability
-                foreach (var unavailable in caregiverProfile.UnavailablePeriods)
-                {
-                    if (occurrenceDate.Date >= unavailable.StartDate.Date && 
-                        occurrenceDate.Date <= unavailable.EndDate.Date)
-                    {
-                        conflicts.Add(new ScheduleConflict
-                        {
-                            Type = "CaregiverNotAvailable",
-                            Description = $"Caregiver unavailable ({unavailable.Reason})",
-                            Date = occurrenceDate,
-                            CaregiverName = newSchedule.CaregiverName,
-                            ClientName = newSchedule.ClientName,
-                            Severity = "Medium"
-                        });
-                    }
-                }
-            }
-
-            return conflicts;
-        }
-
-        // Batch helpers (used by DetectAllConflicts)
-        private static void CheckDailyHourLimits(ScheduleInfo schedule, DateTime date, BatchScheduleInfo batchInfo, List<ConflictResult> conflicts)
-        {
-            // base schedule hours
-            var dailyHours = (schedule.EndTime - schedule.StartTime).TotalHours;
-
-            // Sum hours for other schedules occurring on the same date
-            dailyHours += batchInfo.NearbySchedules
-                .Where(s => s.StartDate <= date && s.EndDate >= date)
-                .Sum(s => (s.EndTime - s.StartTime).TotalHours);
-
-            if (dailyHours > batchInfo.CaregiverConstraints.MaxDailyHours)
-            {
-                conflicts.Add(new ConflictResult
-                {
-                    Type = ConflictType.ExceedsDailyHourLimit,
-                    Description = $"Daily hours ({dailyHours:F1}) exceed limit of {batchInfo.CaregiverConstraints.MaxDailyHours}",
-                    AffectedDate = date,
-                    CaregiverName = schedule.CaregiverName,
-                    Severity = "High"
-                });
-            }
-        }
-
-        private static void CheckWeeklyHourLimits(ScheduleInfo schedule, DateTime date, BatchScheduleInfo batchInfo, List<ConflictResult> conflicts)
-        {
-            // Determine week range (Monday..Sunday)
-            var weekStart = date.AddDays(-(int)date.DayOfWeek + 1);
-            var weekEnd = weekStart.AddDays(6);
-
-            var weeklyHours = (schedule.EndTime - schedule.StartTime).TotalHours;
-
-            // Sum hours for schedules that intersect the week
-            weeklyHours += batchInfo.NearbySchedules
-                .Where(s => s.StartDate <= weekEnd && s.EndDate >= weekStart)
-                .Sum(s => (s.EndTime - s.StartTime).TotalHours);
-
-            if (weeklyHours > batchInfo.CaregiverConstraints.MaxWeeklyHours)
-            {
-                conflicts.Add(new ConflictResult
-                {
-                    Type = ConflictType.ExceedsWeeklyHourLimit,
-                    Description = $"Weekly hours ({weeklyHours:F1}) exceed limit of {batchInfo.CaregiverConstraints.MaxWeeklyHours}",
-                    AffectedDate = date,
-                    CaregiverName = schedule.CaregiverName,
-                    Severity = "High"
-                });
-            }
-        }
-
-        private static void CheckComplianceStatus(ScheduleInfo schedule, DateTime date, CaregiverConstraints constraints, List<ConflictResult> conflicts)
-        {
-            if (constraints.LicenseExpiry.HasValue && date > constraints.LicenseExpiry.Value)
-            {
-                conflicts.Add(new ConflictResult
-                {
-                    Type = ConflictType.CaregiverComplianceExpired,
-                    Description = $"License expires on {constraints.LicenseExpiry.Value:yyyy-MM-dd}",
-                    AffectedDate = date,
-                    CaregiverName = schedule.CaregiverName,
-                    Severity = "Critical"
-                });
-            }
-
-            if (constraints.InsuranceExpiry.HasValue && date > constraints.InsuranceExpiry.Value)
-            {
-                conflicts.Add(new ConflictResult
-                {
-                    Type = ConflictType.CaregiverComplianceExpired,
-                    Description = $"Insurance expires on {constraints.InsuranceExpiry.Value:yyyy-MM-dd}",
-                    AffectedDate = date,
-                    CaregiverName = schedule.CaregiverName,
-                    Severity = "High"
-                });
-            }
-        }
-
-        private static void CheckClientAuthorization(ScheduleInfo schedule, DateTime date, List<ClientAuthorization> authorizations, List<ConflictResult> conflicts)
-        {
-            var auth = authorizations.FirstOrDefault(a => a.ClientName == schedule.ClientName);
-            if (auth == null) return;
-
-            if (date < auth.AuthorizationStart || date > auth.AuthorizationEnd)
-            {
-                conflicts.Add(new ConflictResult
-                {
-                    Type = ConflictType.AuthorizationLimitExceeded,
-                    Description = $"Date outside authorization period ({auth.AuthorizationStart:yyyy-MM-dd} to {auth.AuthorizationEnd:yyyy-MM-dd})",
-                    AffectedDate = date,
-                    CaregiverName = schedule.CaregiverName,
-                    ClientName = schedule.ClientName,
-                    Severity = "High"
-                });
-            }
-
-            var scheduleHours = (schedule.EndTime - schedule.StartTime).TotalHours;
-            if (scheduleHours > auth.MaxDailyHours)
-            {
-                conflicts.Add(new ConflictResult
-                {
-                    Type = ConflictType.AuthorizationLimitExceeded,
-                    Description = $"Hours ({scheduleHours:F1}) exceed client's daily limit ({auth.MaxDailyHours})",
-                    AffectedDate = date,
-                    CaregiverName = schedule.CaregiverName,
-                    ClientName = schedule.ClientName,
-                    Severity = "High"
-                });
-            }
         }
     }
 
