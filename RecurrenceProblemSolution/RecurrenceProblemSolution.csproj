@@ -8,13 +8,14 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="9.0.4" />
-    <PackageReference Include="RangeTree" Version="3.0.1" />
+    <Compile Remove="IntervalHelper\**" />
+    <EmbeddedResource Remove="IntervalHelper\**" />
+    <None Remove="IntervalHelper\**" />
   </ItemGroup>
 
   <ItemGroup>
-    <Folder Include="IntervalHelper\" />
-    <Folder Include="Tests\" />
+    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="9.0.4" />
+    <PackageReference Include="RangeTree" Version="3.0.1" />
   </ItemGroup>
 
 </Project>
