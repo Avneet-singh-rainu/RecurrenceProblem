@@ -6,7 +6,20 @@ using System.Diagnostics;
 
 class Program
 {
+    // ========================================
+    // CONFIGURATION CONSTANTS
+    // ========================================
+    
+    // Week start day configuration (0 = Sunday, 1 = Monday, 2 = Tuesday, etc.)
+    public static DayOfWeek WEEK_START_DAY = DayOfWeek.Wednesday;
+
+    
+    // Weekly threshold for pattern fetching (days before/after)
+    public const int WEEKLY_THRESHOLD_DAYS = 7;
+    
+    // ========================================
     // PERFORMANCE MONITORING FOR CONFLICT DETECTION
+    // ========================================
     public class PerformanceMetrics
     {
         public long ExecutionTimeMs { get; set; }
@@ -73,7 +86,75 @@ class Program
         }
     }
 
-    // CONFLICT DETECTION SYSTEM DATA STRUCTURES
+    // ========================================
+    // SIMPLIFIED CONFLICT DETECTION DATA STRUCTURES
+    // ========================================
+    
+    // Step 1: Pattern data from database with extended date range
+    public class PatternData
+    {
+        public int PatternId { get; set; }
+        public int ScheduleId { get; set; }
+        public DateTime StartDate { get; set; }
+        public DateTime EndDate { get; set; }
+        public TimeSpan StartTime { get; set; }
+        public TimeSpan EndTime { get; set; }
+        public int CaregiverId { get; set; }
+        public string CaregiverName { get; set; } = string.Empty;
+        public string RecurrenceRule { get; set; } = string.Empty;
+        public string? ServiceType { get; set; }
+    }
+    
+    // Step 2: Caregiver constraints and preferences
+    public class CaregiverData
+    {
+        public int CaregiverId { get; set; }
+        public string CaregiverName { get; set; } = string.Empty;
+        
+        // Compliance data
+        public DateTime? LicenseExpiry { get; set; }
+        public DateTime? InsuranceExpiry { get; set; }
+        public DateTime? CertificationExpiry { get; set; }
+        
+        // Preferences
+        public List<string> NotPreferredClients { get; set; } = new();
+        
+        // Unavailability periods
+        public List<UnavailabilityPeriod> UnavailablePeriods { get; set; } = new();
+        
+        // Hour limits
+        public int MaxDailyHours { get; set; } = 16;
+        public int MaxWeeklyHours { get; set; } = 60;
+        
+        // Distance limit (optional for future)
+        public double? MaxDistanceMiles { get; set; }
+    }
+    
+    // Step 3: Materialized shift sorted by date and time
+    public class MaterializedShift
+    {
+        public int ScheduleId { get; set; }
+        public int PatternId { get; set; }
+        public DateTime Date { get; set; }
+        public TimeSpan StartTime { get; set; }
+        public TimeSpan EndTime { get; set; }
+        public int CaregiverId { get; set; }
+        public string CaregiverName { get; set; } = string.Empty;
+        public string ClientName { get; set; } = string.Empty;
+        public double DurationHours { get; set; }
+        public DateTime WeekStartDate { get; set; } // For weekly hour calculation
+        
+        // Cumulative hour tracking (calculated during materialization)
+        public double CumulativeDailyHours { get; set; }  // Total hours for this caregiver on this day
+        public double CumulativeWeeklyHours { get; set; } // Total hours for this caregiver in this week
+        
+        public DateTime GetFullStartDateTime() => Date.Add(StartTime);
+        public DateTime GetFullEndDateTime() => Date.Add(EndTime);
+    }
+    
+    // ========================================
+    // LEGACY CONFLICT DETECTION SYSTEM DATA STRUCTURES
+    // ========================================
     public enum ConflictType
     {
         ScheduleOverlap,
@@ -202,6 +283,15 @@ class Program
         public string? ServiceType { get; set; }
     }
 
+    public class BatchScheduleInfo
+    {
+        public List<ScheduleInfo> NearbySchedules { get; set; } = new();
+        public CaregiverConstraints CaregiverConstraints { get; set; } = new();
+        public List<ClientAuthorization> ClientAuthorizations { get; set; } = new();
+        public DateTime WindowStart { get; set; }
+        public DateTime WindowEnd { get; set; }
+        public string CaregiverName { get; set; } = string.Empty;
+    }
 
     static void Main()
     {
@@ -310,8 +400,34 @@ class Program
 
         Console.WriteLine("\n🔍 Checking for conflicts...");
 
-        // Detect conflicts
-        var conflicts = DetectConflictsForNewSchedule(conn, newSchedule);
+        // Get caregiver ID for the new schedule
+        int? newCaregiverId = GetCaregiverIdByName(conn, newSchedule.CaregiverName);
+        if (!newCaregiverId.HasValue)
+        {
+            Console.WriteLine($"❌ Caregiver '{newSchedule.CaregiverName}' not found in database");
+            return;
+        }
+
+        // Detect conflicts using simplified approach - passing new task details for overlap checking
+        var conflictResults = SimplifiedConflictDetector.DetectConflictsSimplified(
+            conn,
+            newSchedule.StartDate,
+            newSchedule.EndDate,
+            newCaregiverId.Value,
+            excludeScheduleId: null,
+            newStartTime: newSchedule.StartTime,
+            newEndTime: newSchedule.EndTime,
+            newRecurrenceRule: newSchedule.RecurrenceRule
+        );
+        
+        // Convert to old format for display compatibility
+        var conflicts = conflictResults.Select(c => new ScheduleConflict
+        {
+            Type = c.Type.ToString(),
+            Description = c.Description,
+            Date = c.AffectedDate ?? newSchedule.StartDate,
+            Severity = c.Severity
+        }).ToList();
 
         if (conflicts.Any())
         {
@@ -497,7 +613,57 @@ class Program
 
         // CONFLICT DETECTION PIPELINE
         Console.WriteLine("\n🔍 Running conflict detection...");
-        var conflicts = ConflictDetectionEngine.DetectAllConflicts(conn, updateRequest);
+        
+        // Get schedule info to determine date range for conflict checking
+        var scheduleInfo = GetScheduleInfoForConflictCheck(conn, scheduleId);
+        if (scheduleInfo == null)
+        {
+            Console.WriteLine("❌ Could not retrieve schedule information");
+            return;
+        }
+        
+        // Determine effective date range based on update type
+        DateTime checkStartDate, checkEndDate;
+        switch (updateType)
+        {
+            case 1: // Update This Only
+                checkStartDate = occurrenceDate;
+                checkEndDate = occurrenceDate;
+                break;
+            case 2: // Update This and Forward
+                checkStartDate = occurrenceDate;
+                checkEndDate = scheduleInfo.EndDate;
+                break;
+            case 3: // Update All
+                checkStartDate = scheduleInfo.StartDate;
+                checkEndDate = scheduleInfo.EndDate;
+                break;
+            default:
+                checkStartDate = scheduleInfo.StartDate;
+                checkEndDate = scheduleInfo.EndDate;
+                break;
+        }
+        
+        // Get caregiver ID (use new caregiver if specified, otherwise existing)
+        string caregiverToCheck = newCaregiverName ?? scheduleInfo.CaregiverName;
+        int? checkCaregiverId = GetCaregiverIdByName(conn, caregiverToCheck);
+        
+        // Determine new times and recurrence rule (use new if specified, otherwise existing)
+        TimeSpan checkStartTime = newStartTime ?? scheduleInfo.StartTime;
+        TimeSpan checkEndTime = newEndTime ?? scheduleInfo.EndTime;
+        string checkRecurrenceRule = newRecurrenceRule ?? scheduleInfo.RecurrenceRule;
+        
+        // Use simplified conflict detector - passing new task details for overlap checking
+        var conflicts = SimplifiedConflictDetector.DetectConflictsSimplified(
+            conn,
+            checkStartDate,
+            checkEndDate,
+            checkCaregiverId,
+            excludeScheduleId: scheduleId,  // Exclude current schedule being updated
+            newStartTime: checkStartTime,
+            newEndTime: checkEndTime,
+            newRecurrenceRule: checkRecurrenceRule
+        );
 
         if (conflicts.Any())
         {
@@ -1242,7 +1408,7 @@ class Program
             testSchedule.EndDate, 
             testSchedule.RecurrenceRule);
 
-        Console.WriteLine($"\n📅 Materialized {occurrences.Count} occurrences:");
+        Console.WriteLine($"📅 Materialized {occurrences.Count} occurrences:");
         foreach (var date in occurrences)
         {
             Console.WriteLine($"  - {date:yyyy-MM-dd} ({date.DayOfWeek})");
@@ -1333,7 +1499,7 @@ class Program
                     {
                         "Critical" => "🔴",
                         "High" => "🟠",
-                        "Medium" => "🟡", 
+                        "Medium" => "🟡",
                         "Low" => "🟢",
                         _ => "⚪"
                     };
@@ -1698,6 +1864,44 @@ class Program
         public string RecurrenceRule { get; set; } = string.Empty;
     }
 
+    // Helper to get schedule info for conflict checking (without transaction)
+    static ScheduleInfo? GetScheduleInfoForConflictCheck(NpgsqlConnection conn, int scheduleId)
+    {
+        string sql = @"
+            SELECT s.schedule_id, c.client_name, cg.caregiver_name, 
+                   s.start_date, s.end_date, sp.start_time, sp.end_time, 
+                   sp.recurrence_rule, sp.service_type
+            FROM schedule s
+            JOIN schedule_pattern sp ON s.schedule_id = sp.schedule_id
+            JOIN client c ON s.client_id = c.client_id
+            JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
+            WHERE s.schedule_id = @id
+            LIMIT 1;
+        ";
+
+        using var cmd = new NpgsqlCommand(sql, conn);
+        cmd.Parameters.AddWithValue("@id", scheduleId);
+        using var reader = cmd.ExecuteReader();
+
+        if (reader.Read())
+        {
+            return new ScheduleInfo
+            {
+                ScheduleId = reader.GetInt32(0),
+                ClientName = reader.GetString(1),
+                CaregiverName = reader.GetString(2),
+                StartDate = reader.GetDateTime(3),
+                EndDate = reader.GetDateTime(4),
+                StartTime = reader.GetTimeSpan(5),
+                EndTime = reader.GetTimeSpan(6),
+                RecurrenceRule = reader.GetString(7),
+                ServiceType = reader.IsDBNull(8) ? null : reader.GetString(8)
+            };
+        }
+
+        return null;
+    }
+    
     static SchedulePatternInfo? GetSchedulePattern(NpgsqlConnection conn, NpgsqlTransaction tran, int scheduleId)
     {
         string sql = @"
@@ -1810,17 +2014,1042 @@ class Program
         }
     }
 
-    // CONFLICT DETECTION SYSTEM
-    public static class ConflictDetectionEngine
+    // ========================================
+    // SIMPLIFIED CONFLICT DETECTION ENGINE
+    // ========================================
+    public static class SimplifiedConflictDetector
     {
-        public static List<ConflictResult> DetectAllConflicts(NpgsqlConnection conn, UpdateRequest request)
+        // STEP 1: Fetch patterns from DB with extended date range (±7 days)
+        public static List<PatternData> FetchPatternsWithThreshold(
+            NpgsqlConnection conn, 
+            DateTime taskStartDate, 
+            DateTime taskEndDate,
+            int? excludeScheduleId = null)
         {
-            // Start performance monitoring
+            var patterns = new List<PatternData>();
+            
+            // Extend date range by WEEKLY_THRESHOLD_DAYS
+            var extendedStartDate = taskStartDate.AddDays(-WEEKLY_THRESHOLD_DAYS);
+            var extendedEndDate = taskEndDate.AddDays(WEEKLY_THRESHOLD_DAYS);
+            
+            Console.WriteLine($"📅 Fetching patterns from {extendedStartDate:yyyy-MM-dd} to {extendedEndDate:yyyy-MM-dd}");
+            
+            // Build SQL with conditional exclusion to avoid parameter type inference issues
+            string sql;
+            if (excludeScheduleId.HasValue)
+            {
+                sql = @"
+                    SELECT 
+                        sp.pattern_id,
+                        sp.schedule_id,
+                        sp.start_date,
+                        sp.end_date,
+                        sp.start_time,
+                        sp.end_time,
+                        sp.caregiver_id,
+                        cg.caregiver_name,
+                        sp.recurrence_rule,
+                        sp.service_type
+                    FROM schedule_pattern sp
+                    JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
+                    JOIN schedule s ON sp.schedule_id = s.schedule_id
+                    WHERE sp.is_active = true
+                      AND sp.start_date <= @extended_end_date
+                      AND sp.end_date >= @extended_start_date
+                      AND sp.schedule_id != @exclude_schedule_id
+                    ORDER BY sp.start_date, sp.start_time;
+                ";
+            }
+            else
+            {
+                sql = @"
+                    SELECT 
+                        sp.pattern_id,
+                        sp.schedule_id,
+                        sp.start_date,
+                        sp.end_date,
+                        sp.start_time,
+                        sp.end_time,
+                        sp.caregiver_id,
+                        cg.caregiver_name,
+                        sp.recurrence_rule,
+                        sp.service_type
+                    FROM schedule_pattern sp
+                    JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
+                    JOIN schedule s ON sp.schedule_id = s.schedule_id
+                    WHERE sp.is_active = true
+                      AND sp.start_date <= @extended_end_date
+                      AND sp.end_date >= @extended_start_date
+                    ORDER BY sp.start_date, sp.start_time;
+                ";
+            }
+            
+            using var cmd = new NpgsqlCommand(sql, conn);
+            cmd.Parameters.AddWithValue("@extended_start_date", extendedStartDate);
+            cmd.Parameters.AddWithValue("@extended_end_date", extendedEndDate);
+            if (excludeScheduleId.HasValue)
+            {
+                cmd.Parameters.AddWithValue("@exclude_schedule_id", excludeScheduleId.Value);
+            }
+            
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                patterns.Add(new PatternData
+                {
+                    PatternId = reader.GetInt32(0),
+                    ScheduleId = reader.GetInt32(1),
+                    StartDate = reader.GetDateTime(2),
+                    EndDate = reader.GetDateTime(3),
+                    StartTime = reader.GetTimeSpan(4),
+                    EndTime = reader.GetTimeSpan(5),
+                    CaregiverId = reader.GetInt32(6),
+                    CaregiverName = reader.GetString(7),
+                    RecurrenceRule = reader.IsDBNull(8) ? "" : reader.GetString(8),
+                    ServiceType = reader.IsDBNull(9) ? null : reader.GetString(9)
+                });
+            }
+            
+            Console.WriteLine($"   ✅ Fetched {patterns.Count} patterns");
+            return patterns;
+        }
+        
+        // STEP 2: Fetch all caregiver details (compliance, preferences, unavailability, limits)
+        public static Dictionary<int, CaregiverData> FetchCaregiverData(
+            NpgsqlConnection conn, 
+            List<int> caregiverIds)
+        {
+            var caregiverData = new Dictionary<int, CaregiverData>();
+            
+            if (!caregiverIds.Any()) return caregiverData;
+            
+            Console.WriteLine($"👥 Fetching data for {caregiverIds.Count} caregivers...");
+            
+            // Fetch basic caregiver info with constraints
+            string caregiverSql = @"
+                SELECT 
+                    cg.caregiver_id,
+                    cg.caregiver_name,
+                    cc.max_daily_hours,
+                    cc.max_weekly_hours,
+                    cc.license_expiry,
+                    cc.insurance_expiry,
+                    cc.certification_expiry
+                FROM caregiver cg
+                LEFT JOIN caregiver_constraints cc ON cg.caregiver_id = cc.caregiver_id AND cc.is_active = true
+                WHERE cg.caregiver_id = ANY(@caregiver_ids);
+            ";
+            
+            using (var cmd = new NpgsqlCommand(caregiverSql, conn))
+            {
+                cmd.Parameters.AddWithValue("@caregiver_ids", caregiverIds.ToArray());
+                
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    int caregiverId = reader.GetInt32(0);
+                    caregiverData[caregiverId] = new CaregiverData
+                    {
+                        CaregiverId = caregiverId,
+                        CaregiverName = reader.GetString(1),
+                        MaxDailyHours = reader.IsDBNull(2) ? 16 : reader.GetInt32(2),
+                        MaxWeeklyHours = reader.IsDBNull(3) ? 60 : reader.GetInt32(3),
+                        LicenseExpiry = reader.IsDBNull(4) ? null : reader.GetDateTime(4),
+                        InsuranceExpiry = reader.IsDBNull(5) ? null : reader.GetDateTime(5),
+                        CertificationExpiry = reader.IsDBNull(6) ? null : reader.GetDateTime(6)
+                    };
+                }
+            }
+            
+            // Fetch unavailability periods from caregiver_unavailability table
+            string unavailabilitySql = @"
+                SELECT 
+                    caregiver_id,
+                    start_date,
+                    end_date,
+                    start_time,
+                    end_time,
+                    reason
+                FROM caregiver_unavailability
+                WHERE caregiver_id = ANY(@caregiver_ids);
+            ";
+            
+            using (var cmd = new NpgsqlCommand(unavailabilitySql, conn))
+            {
+                cmd.Parameters.AddWithValue("@caregiver_ids", caregiverIds.ToArray());
+                
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    int caregiverId = reader.GetInt32(0);
+                    if (caregiverData.ContainsKey(caregiverId))
+                    {
+                        caregiverData[caregiverId].UnavailablePeriods.Add(new UnavailabilityPeriod
+                        {
+                            StartDate = reader.GetDateTime(1),
+                            EndDate = reader.GetDateTime(2),
+                            StartTime = reader.IsDBNull(3) ? null : reader.GetTimeSpan(3),
+                            EndTime = reader.IsDBNull(4) ? null : reader.GetTimeSpan(4),
+                            Reason = reader.IsDBNull(5) ? "" : reader.GetString(5)
+                        });
+                    }
+                }
+            }
+            
+            // Fetch client preferences (not preferred clients from caregiver_client_preferences table)
+            string preferencesSql = @"
+                SELECT 
+                    ccp.caregiver_id,
+                    c.client_name
+                FROM caregiver_client_preferences ccp
+                JOIN client c ON ccp.client_id = c.client_id
+                WHERE ccp.caregiver_id = ANY(@caregiver_ids)
+                  AND ccp.preference_type = 'NOT_PREFERRED';
+            ";
+            
+            using (var cmd = new NpgsqlCommand(preferencesSql, conn))
+            {
+                cmd.Parameters.AddWithValue("@caregiver_ids", caregiverIds.ToArray());
+                
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    int caregiverId = reader.GetInt32(0);
+                    string clientName = reader.GetString(1);
+                    
+                    if (caregiverData.ContainsKey(caregiverId))
+                    {
+                        caregiverData[caregiverId].NotPreferredClients.Add(clientName);
+                    }
+                }
+            }
+            
+            Console.WriteLine($"   ✅ Loaded data for {caregiverData.Count} caregivers");
+            return caregiverData;
+        }
+        
+        // STEP 3: Materialize patterns into shifts, sorted by date/time with week start calculation
+        public static List<MaterializedShift> MaterializeAndSortShifts(
+            NpgsqlConnection conn,
+            List<PatternData> patterns,
+            DateTime rangeStart,
+            DateTime rangeEnd)
+        {
+            var shifts = new List<MaterializedShift>();
+            
+            // Extend range by WEEKLY_THRESHOLD_DAYS for accurate weekly hour calculations
+            // This ensures we capture full week context even if week starts before task start date
+            var extendedRangeStart = rangeStart.AddDays(-WEEKLY_THRESHOLD_DAYS);
+            var extendedRangeEnd = rangeEnd.AddDays(WEEKLY_THRESHOLD_DAYS);
+            
+            Console.WriteLine($"🔄 Materializing patterns into shifts...");
+            Console.WriteLine($"   📅 Task range: {rangeStart:yyyy-MM-dd} to {rangeEnd:yyyy-MM-dd}");
+            Console.WriteLine($"   📅 Extended range (±{WEEKLY_THRESHOLD_DAYS} days): {extendedRangeStart:yyyy-MM-dd} to {extendedRangeEnd:yyyy-MM-dd}");
+            
+            // Get client names for each schedule
+            var scheduleClientMap = new Dictionary<int, string>();
+            var scheduleIds = patterns.Select(p => p.ScheduleId).Distinct().ToList();
+            
+            if (scheduleIds.Any())
+            {
+                string clientSql = @"
+                    SELECT s.schedule_id, c.client_name
+                    FROM schedule s
+                    JOIN client c ON s.client_id = c.client_id
+                    WHERE s.schedule_id = ANY(@schedule_ids);
+                ";
+                
+                using var cmd = new NpgsqlCommand(clientSql, conn);
+                cmd.Parameters.AddWithValue("@schedule_ids", scheduleIds.ToArray());
+                
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    scheduleClientMap[reader.GetInt32(0)] = reader.GetString(1);
+                }
+            }
+            
+            // Materialize each pattern according to its recurrence rule
+            int patternCount = 0;
+            foreach (var pattern in patterns)
+            {
+                patternCount++;
+                
+                // Each pattern has its own recurrence rule (important after pattern splits)
+                var occurrences = RecurrenceMaterializer.Materialize(
+                    pattern.StartDate,
+                    pattern.EndDate,
+                    pattern.RecurrenceRule  // ✅ Using pattern's own recurrence rule
+                );
+                
+                // Filter to extended range (±7 days) for accurate weekly hour calculations
+                // This includes shifts before/after task dates that may be in same week
+                var relevantOccurrences = occurrences
+                    .Where(d => d >= extendedRangeStart && d <= extendedRangeEnd)
+                    .ToList();
+                
+                string clientName = scheduleClientMap.TryGetValue(pattern.ScheduleId, out var name) 
+                    ? name 
+                    : "Unknown";
+                
+                // Debug output for first few patterns
+                if (patternCount <= 3)
+                {
+                    Console.WriteLine($"   📋 Pattern {pattern.PatternId} (Schedule {pattern.ScheduleId}): " +
+                                    $"Rule '{pattern.RecurrenceRule}' → {relevantOccurrences.Count} occurrences " +
+                                    $"from {pattern.StartDate:yyyy-MM-dd} to {pattern.EndDate:yyyy-MM-dd}");
+                }
+                
+                foreach (var occurrence in relevantOccurrences)
+                {
+                    var weekStart = GetWeekStartDate(occurrence, WEEK_START_DAY);
+                    var durationHours = (pattern.EndTime - pattern.StartTime).TotalHours;
+                    
+                    shifts.Add(new MaterializedShift
+                    {
+                        ScheduleId = pattern.ScheduleId,
+                        PatternId = pattern.PatternId,
+                        Date = occurrence,
+                        StartTime = pattern.StartTime,
+                        EndTime = pattern.EndTime,
+                        CaregiverId = pattern.CaregiverId,
+                        CaregiverName = pattern.CaregiverName,
+                        ClientName = clientName,
+                        DurationHours = durationHours,
+                        WeekStartDate = weekStart
+                    });
+                }
+            }
+            
+            // Sort by caregiver, then date, then start time (for efficient conflict detection)
+            shifts = shifts
+                .OrderBy(s => s.CaregiverId)
+                .ThenBy(s => s.Date)
+                .ThenBy(s => s.StartTime)
+                .ToList();
+            
+            // ✨ CALCULATE CUMULATIVE HOURS as we materialize
+            // Track cumulative daily and weekly hours for each shift
+            var dailyHoursTracker = new Dictionary<(int caregiverId, DateTime date), double>();
+            var weeklyHoursTracker = new Dictionary<(int caregiverId, DateTime weekStart), double>();
+            
+            foreach (var shift in shifts)
+            {
+                // Track and update daily hours
+                var dailyKey = (shift.CaregiverId, shift.Date);
+                if (!dailyHoursTracker.ContainsKey(dailyKey))
+                    dailyHoursTracker[dailyKey] = 0;
+                dailyHoursTracker[dailyKey] += shift.DurationHours;
+                shift.CumulativeDailyHours = dailyHoursTracker[dailyKey]; // Set cumulative value
+                
+                // Track and update weekly hours
+                var weeklyKey = (shift.CaregiverId, shift.WeekStartDate);
+                if (!weeklyHoursTracker.ContainsKey(weeklyKey))
+                    weeklyHoursTracker[weeklyKey] = 0;
+                weeklyHoursTracker[weeklyKey] += shift.DurationHours;
+                shift.CumulativeWeeklyHours = weeklyHoursTracker[weeklyKey]; // Set cumulative value
+            }
+            
+            // Count shifts within actual task range vs extended range
+            var taskRangeShifts = shifts.Count(s => s.Date >= rangeStart && s.Date <= rangeEnd);
+            var extendedRangeShifts = shifts.Count - taskRangeShifts;
+            
+            Console.WriteLine($"   ✅ Materialized {shifts.Count} total shifts from {patterns.Count} pattern(s)");
+            Console.WriteLine($"      • {taskRangeShifts} shifts in task date range");
+            Console.WriteLine($"      • {extendedRangeShifts} shifts in extended range (for weekly calculations)");
+            Console.WriteLine($"   📊 Shifts span {shifts.GroupBy(s => s.Date).Count()} unique days");
+            Console.WriteLine($"   👥 Involving {shifts.GroupBy(s => s.CaregiverId).Count()} caregiver(s)");
+            Console.WriteLine($"   ⏰ Cumulative hours calculated for each shift");
+            
+            return shifts;
+        }
+        
+        // Helper: Calculate week start date based on configured week start day
+        private static DateTime GetWeekStartDate(DateTime date, DayOfWeek weekStartDay)
+        {
+            int daysFromWeekStart = ((int)date.DayOfWeek - (int)weekStartDay + 7) % 7;
+            return date.AddDays(-daysFromWeekStart).Date;
+        }
+        
+        // Main entry point: Simplified conflict detection
+        public static List<ConflictResult> DetectConflictsSimplified(
+            NpgsqlConnection conn,
+            DateTime taskStartDate,
+            DateTime taskEndDate,
+            int? newCaregiverId = null,
+            int? excludeScheduleId = null,
+            TimeSpan? newStartTime = null,
+            TimeSpan? newEndTime = null,
+            string? newRecurrenceRule = null)
+        {
+            var conflicts = new List<ConflictResult>();
             var stopwatch = Stopwatch.StartNew();
             var initialMemory = GC.GetTotalMemory(false);
             
+            Console.WriteLine("\n" + new string('=', 70));
+            Console.WriteLine("🔍 SIMPLIFIED CONFLICT DETECTION");
+            Console.WriteLine(new string('=', 70));
+            
+            // STEP 1: Fetch patterns with threshold
+            var patterns = FetchPatternsWithThreshold(conn, taskStartDate, taskEndDate, excludeScheduleId);
+            
+            // STEP 2: Fetch caregiver data
+            var caregiverIds = patterns.Select(p => p.CaregiverId).Distinct().ToList();
+            if (newCaregiverId.HasValue && !caregiverIds.Contains(newCaregiverId.Value))
+            {
+                caregiverIds.Add(newCaregiverId.Value);
+            }
+            
+            var caregiverData = FetchCaregiverData(conn, caregiverIds);
+            
+            // STEP 3: Materialize and sort shifts (existing shifts only)
+            var shifts = MaterializeAndSortShifts(conn, patterns, taskStartDate, taskEndDate);
+            
+            // STEP 4: If we have new task details, check for overlaps with existing shifts
+            List<DateTime>? newTaskOccurrenceDates = null;
+            if (newCaregiverId.HasValue && newStartTime.HasValue && newEndTime.HasValue)
+            {
+                conflicts.AddRange(CheckNewTaskOverlaps(
+                    shifts, 
+                    taskStartDate, 
+                    taskEndDate, 
+                    newCaregiverId.Value, 
+                    newStartTime.Value, 
+                    newEndTime.Value,
+                    newRecurrenceRule ?? "2 1 0",  // Default to daily if not specified
+                    out newTaskOccurrenceDates
+                ));
+            }
+            
+            // Filter shifts for compliance and availability checks (only on new task dates)
+            var shiftsToCheck = shifts;
+            if (newTaskOccurrenceDates != null && newTaskOccurrenceDates.Any())
+            {
+                shiftsToCheck = shifts.Where(s => newTaskOccurrenceDates.Contains(s.Date)).ToList();
+                Console.WriteLine($"   📅 Filtering compliance/availability to {newTaskOccurrenceDates.Count} dates where new task occurs");
+            }
+            
+            // Compliance and availability checks (filtered to new task dates)
+            conflicts.AddRange(CheckCaregiverCompliance(shiftsToCheck, caregiverData));
+            conflicts.AddRange(CheckCaregiverAvailability(shiftsToCheck, caregiverData));
+            
+            // SIMPLIFIED HOUR TRACKING: Calculate hours as we materialize
+            if (newTaskOccurrenceDates != null && newTaskOccurrenceDates.Any() && newCaregiverId.HasValue && newStartTime.HasValue && newEndTime.HasValue)
+            {
+                var newTaskDurationHours = (newEndTime.Value - newStartTime.Value).TotalHours;
+                
+                // Check daily/weekly limits with simplified tracking
+                conflicts.AddRange(CheckDailyHourLimitsSimplified(
+                    shifts, 
+                    caregiverData, 
+                    newTaskOccurrenceDates, 
+                    newCaregiverId.Value, 
+                    newTaskDurationHours
+                ));
+                
+                conflicts.AddRange(CheckWeeklyHourLimitsSimplified(
+                    shifts, 
+                    caregiverData, 
+                    newTaskOccurrenceDates, 
+                    newCaregiverId.Value, 
+                    newTaskDurationHours
+                ));
+            }
+            else
+            {
+                // No new task, check existing shifts only
+                conflicts.AddRange(CheckDailyHourLimitsSimplified(shifts, caregiverData));
+                conflicts.AddRange(CheckWeeklyHourLimitsSimplified(shifts, caregiverData));
+            }
+            
+            // Performance metrics
+            stopwatch.Stop();
+            var finalMemory = GC.GetTotalMemory(false);
+            var metrics = new PerformanceMetrics
+            {
+                ExecutionTimeMs = stopwatch.ElapsedMilliseconds,
+                MemoryUsedBytes = Math.Max(0, finalMemory - initialMemory),
+                TotalOccurrencesChecked = shifts.Count,
+                ConflictsFound = conflicts.Count,
+                PhaseDescription = "Simplified Conflict Detection"
+            };
+            
+            metrics.PrintMetrics();
+            
+            return conflicts;
+        }
+        
+        // Conflict check methods (simplified versions)
+        
+        // Check if NEW task overlaps with existing shifts
+        private static List<ConflictResult> CheckNewTaskOverlaps(
+            List<MaterializedShift> existingShifts,
+            DateTime newTaskStartDate,
+            DateTime newTaskEndDate,
+            int newCaregiverId,
+            TimeSpan newStartTime,
+            TimeSpan newEndTime,
+            string newRecurrenceRule,
+            out List<DateTime>? newTaskOccurrenceDates)
+        {
             var conflicts = new List<ConflictResult>();
             
+            // Materialize the new task to get all its occurrence dates
+            var newTaskOccurrences = RecurrenceMaterializer.Materialize(
+                newTaskStartDate,
+                newTaskEndDate,
+                newRecurrenceRule
+            );
+            
+            // Return the occurrence dates via out parameter so caller can filter other checks
+            newTaskOccurrenceDates = newTaskOccurrences;
+            
+            Console.WriteLine($"   🔍 Checking {newTaskOccurrences.Count} new task occurrences against existing shifts...");
+            
+            // For each occurrence of the new task
+            foreach (var newTaskDate in newTaskOccurrences)
+            {
+                // Find all existing shifts for this caregiver on this date
+                var existingShiftsOnDate = existingShifts
+                    .Where(s => s.CaregiverId == newCaregiverId && s.Date == newTaskDate)
+                    .ToList();
+                
+                // Check each existing shift for time overlap
+                foreach (var existingShift in existingShiftsOnDate)
+                {
+                    // Check if times overlap or are adjacent
+                    // Overlap occurs if: new task starts before existing ends AND new task ends after existing starts
+                    bool timesOverlap = newStartTime < existingShift.EndTime && newEndTime > existingShift.StartTime;
+                    bool timesAdjacent = newEndTime == existingShift.StartTime || newStartTime == existingShift.EndTime;
+                    
+                    if (timesOverlap || timesAdjacent)
+                    {
+                        string conflictType = timesAdjacent ? "adjacent (no break)" : "overlapping";
+                        
+                        conflicts.Add(new ConflictResult
+                        {
+                            Type = ConflictType.ScheduleOverlap,
+                            Description = $"New task has {conflictType} time with existing shift on {newTaskDate:yyyy-MM-dd}: " +
+                                        $"New task: {newStartTime:hh\\:mm}-{newEndTime:hh\\:mm}, " +
+                                        $"Existing shift: {existingShift.StartTime:hh\\:mm}-{existingShift.EndTime:hh\\:mm} " +
+                                        $"(Schedule {existingShift.ScheduleId}, Client: {existingShift.ClientName})",
+                            AffectedDate = newTaskDate,
+                            CaregiverName = existingShift.CaregiverName,
+                            ClientName = existingShift.ClientName,
+                            Severity = "High"
+                        });
+                    }
+                }
+            }
+            
+            if (conflicts.Any())
+            {
+                Console.WriteLine($"   ⚠️  Found {conflicts.Count} time overlap conflicts with existing shifts");
+            }
+            else
+            {
+                Console.WriteLine($"   ✅ No time overlaps with existing shifts");
+            }
+            
+            return conflicts;
+        }
+        
+        private static List<ConflictResult> CheckShiftOverlaps(List<MaterializedShift> shifts)
+        {
+            var conflicts = new List<ConflictResult>();
+            
+            // Group by caregiver and date to check for overlaps
+            var groupedByCaregiverAndDate = shifts
+                .GroupBy(s => new { s.CaregiverId, s.Date })
+                .Where(g => g.Count() > 1);  // Only check dates with multiple shifts
+            
+            foreach (var group in groupedByCaregiverAndDate)
+            {
+                // Sort shifts by start time for this caregiver on this date
+                var dailyShifts = group.OrderBy(s => s.StartTime).ToList();
+                
+                // Compare each shift with all subsequent shifts on the same day
+                for (int i = 0; i < dailyShifts.Count; i++)
+                {
+                    var currentShift = dailyShifts[i];
+                    
+                    for (int j = i + 1; j < dailyShifts.Count; j++)
+                    {
+                        var otherShift = dailyShifts[j];
+                        
+                        // Check for overlap or adjacent times (no gap allowed)
+                        // Overlap: current ends after other starts
+                        // Adjacent: current ends exactly when other starts (e.g., 9:00-9:00)
+                        if (currentShift.EndTime >= otherShift.StartTime)
+                        {
+                            string conflictType = currentShift.EndTime == otherShift.StartTime 
+                                ? "adjacent (no break)" 
+                                : "overlapping";
+                            
+                            conflicts.Add(new ConflictResult
+                            {
+                                Type = ConflictType.ScheduleOverlap,
+                                Description = $"Caregiver {currentShift.CaregiverName} has {conflictType} shifts on {currentShift.Date:yyyy-MM-dd}: " +
+                                            $"Shift 1: {currentShift.StartTime:hh\\:mm}-{currentShift.EndTime:hh\\:mm} " +
+                                            $"(Schedule {currentShift.ScheduleId}, Client: {currentShift.ClientName}), " +
+                                            $"Shift 2: {otherShift.StartTime:hh\\:mm}-{otherShift.EndTime:hh\\:mm} " +
+                                            $"(Schedule {otherShift.ScheduleId}, Client: {otherShift.ClientName})",
+                                AffectedDate = currentShift.Date,
+                                CaregiverName = currentShift.CaregiverName,
+                                ClientName = currentShift.ClientName,
+                                Severity = "High"
+                            });
+                        }
+                    }
+                }
+            }
+            
+            return conflicts;
+        }
+        
+        private static List<ConflictResult> CheckCaregiverCompliance(
+            List<MaterializedShift> shifts, 
+            Dictionary<int, CaregiverData> caregiverData)
+        {
+            var conflicts = new List<ConflictResult>();
+            
+            foreach (var shift in shifts)
+            {
+                if (!caregiverData.TryGetValue(shift.CaregiverId, out var data))
+                    continue;
+                
+                // Check license expiry
+                if (data.LicenseExpiry.HasValue && shift.Date >= data.LicenseExpiry.Value)
+                {
+                    conflicts.Add(new ConflictResult
+                    {
+                        Type = ConflictType.CaregiverComplianceExpired,
+                        Description = $"Caregiver {shift.CaregiverName}'s license expired on {data.LicenseExpiry:yyyy-MM-dd}",
+                        AffectedDate = shift.Date,
+                        CaregiverName = shift.CaregiverName,
+                        Severity = "High"
+                    });
+                }
+                
+                // Check insurance expiry
+                if (data.InsuranceExpiry.HasValue && shift.Date >= data.InsuranceExpiry.Value)
+                {
+                    conflicts.Add(new ConflictResult
+                    {
+                        Type = ConflictType.CaregiverComplianceExpired,
+                        Description = $"Caregiver {shift.CaregiverName}'s insurance expired on {data.InsuranceExpiry:yyyy-MM-dd}",
+                        AffectedDate = shift.Date,
+                        CaregiverName = shift.CaregiverName,
+                        Severity = "High"
+                    });
+                }
+                
+                // Check certification expiry
+                if (data.CertificationExpiry.HasValue && shift.Date >= data.CertificationExpiry.Value)
+                {
+                    conflicts.Add(new ConflictResult
+                    {
+                        Type = ConflictType.CaregiverComplianceExpired,
+                        Description = $"Caregiver {shift.CaregiverName}'s certification expired on {data.CertificationExpiry:yyyy-MM-dd}",
+                        AffectedDate = shift.Date,
+                        CaregiverName = shift.CaregiverName,
+                        Severity = "High"
+                    });
+                }
+            }
+            
+            return conflicts;
+        }
+        
+        private static List<ConflictResult> CheckCaregiverAvailability(
+            List<MaterializedShift> shifts,
+            Dictionary<int, CaregiverData> caregiverData)
+        {
+            var conflicts = new List<ConflictResult>();
+            
+            foreach (var shift in shifts)
+            {
+                if (!caregiverData.TryGetValue(shift.CaregiverId, out var data))
+                    continue;
+                
+                foreach (var unavailable in data.UnavailablePeriods)
+                {
+                    // Check if shift falls within unavailable period
+                    if (shift.Date >= unavailable.StartDate && shift.Date <= unavailable.EndDate)
+                    {
+                        // If time-specific unavailability, check times too
+                        bool timeConflict = true;
+                        if (unavailable.StartTime.HasValue && unavailable.EndTime.HasValue)
+                        {
+                            timeConflict = shift.StartTime < unavailable.EndTime && 
+                                         shift.EndTime > unavailable.StartTime;
+                        }
+                        
+                        if (timeConflict)
+                        {
+                            conflicts.Add(new ConflictResult
+                            {
+                                Type = ConflictType.CaregiverNotAvailable,
+                                Description = $"Caregiver {shift.CaregiverName} is unavailable: {unavailable.Reason}",
+                                AffectedDate = shift.Date,
+                                CaregiverName = shift.CaregiverName,
+                                Severity = "High"
+                            });
+                        }
+                    }
+                }
+                
+                // Check client preferences
+                if (data.NotPreferredClients.Contains(shift.ClientName))
+                {
+                    conflicts.Add(new ConflictResult
+                    {
+                        Type = ConflictType.CaregiverNotPreferred,
+                        Description = $"Caregiver {shift.CaregiverName} is not preferred for client {shift.ClientName}",
+                        AffectedDate = shift.Date,
+                        CaregiverName = shift.CaregiverName,
+                        ClientName = shift.ClientName,
+                        Severity = "Medium"
+                    });
+                }
+            }
+            
+            return conflicts;
+        }
+        
+        // ✨ OPTIMIZED: Use pre-calculated cumulative hours from materialization
+        private static List<ConflictResult> CheckDailyHourLimitsSimplified(
+            List<MaterializedShift> shifts,
+            Dictionary<int, CaregiverData> caregiverData,
+            List<DateTime>? newTaskDates = null,
+            int? newTaskCaregiverId = null,
+            double? newTaskDurationHours = null)
+        {
+            var conflicts = new List<ConflictResult>();
+            
+            // If we have a new task, add its hours to the cumulative hours
+            if (newTaskDates != null && newTaskCaregiverId.HasValue && newTaskDurationHours.HasValue)
+            {
+                foreach (var date in newTaskDates)
+                {
+                    // Find the last shift for this caregiver on this date (has cumulative hours)
+                    var lastShiftOnDate = shifts
+                        .Where(s => s.CaregiverId == newTaskCaregiverId.Value && s.Date == date)
+                        .OrderByDescending(s => s.StartTime)
+                        .FirstOrDefault();
+                    
+                    // Calculate total hours including new task
+                    var totalHours = (lastShiftOnDate?.CumulativeDailyHours ?? 0) + newTaskDurationHours.Value;
+                    
+                    if (!caregiverData.TryGetValue(newTaskCaregiverId.Value, out var data))
+                        continue;
+                    
+                    if (totalHours > data.MaxDailyHours)
+                    {
+                        conflicts.Add(new ConflictResult
+                        {
+                            Type = ConflictType.ExceedsDailyHourLimit,
+                            Description = $"Caregiver {data.CaregiverName} exceeds daily limit on {date:yyyy-MM-dd}: " +
+                                        $"{totalHours:F1} hours scheduled (max: {data.MaxDailyHours})",
+                            AffectedDate = date,
+                            CaregiverName = data.CaregiverName,
+                            Severity = "High"
+                        });
+                    }
+                }
+            }
+            else
+            {
+                // No new task - check cumulative hours in existing shifts
+                // Group by caregiver and date, get the last shift (has cumulative total)
+                var dailyTotals = shifts
+                    .GroupBy(s => new { s.CaregiverId, s.Date })
+                    .Select(g => new
+                    {
+                        g.Key.CaregiverId,
+                        g.Key.Date,
+                        TotalHours = g.OrderByDescending(s => s.StartTime).First().CumulativeDailyHours
+                    });
+                
+                foreach (var daily in dailyTotals)
+                {
+                    if (!caregiverData.TryGetValue(daily.CaregiverId, out var data))
+                        continue;
+                    
+                    if (daily.TotalHours > data.MaxDailyHours)
+                    {
+                        conflicts.Add(new ConflictResult
+                        {
+                            Type = ConflictType.ExceedsDailyHourLimit,
+                            Description = $"Caregiver {data.CaregiverName} exceeds daily limit on {daily.Date:yyyy-MM-dd}: " +
+                                        $"{daily.TotalHours:F1} hours scheduled (max: {data.MaxDailyHours})",
+                            AffectedDate = daily.Date,
+                            CaregiverName = data.CaregiverName,
+                            Severity = "High"
+                        });
+                    }
+                }
+            }
+            
+            return conflicts;
+        }
+        
+        // ✨ OPTIMIZED: Use pre-calculated cumulative hours from materialization
+        private static List<ConflictResult> CheckWeeklyHourLimitsSimplified(
+            List<MaterializedShift> shifts,
+            Dictionary<int, CaregiverData> caregiverData,
+            List<DateTime>? newTaskDates = null,
+            int? newTaskCaregiverId = null,
+            double? newTaskDurationHours = null)
+        {
+            var conflicts = new List<ConflictResult>();
+            
+            // If we have a new task, add its hours to the cumulative hours
+            if (newTaskDates != null && newTaskCaregiverId.HasValue && newTaskDurationHours.HasValue)
+            {
+                // Get relevant weeks from new task dates
+                var relevantWeeks = newTaskDates
+                    .Select(d =>
+                    {
+                        int daysSinceWeekStart = ((int)d.DayOfWeek - (int)WEEK_START_DAY + 7) % 7;
+                        return d.AddDays(-daysSinceWeekStart).Date;
+                    })
+                    .Distinct();
+                
+                foreach (var weekStart in relevantWeeks)
+                {
+                    // Find the last shift for this caregiver in this week (has cumulative hours)
+                    var lastShiftInWeek = shifts
+                        .Where(s => s.CaregiverId == newTaskCaregiverId.Value && s.WeekStartDate == weekStart)
+                        .OrderByDescending(s => s.Date)
+                        .ThenByDescending(s => s.StartTime)
+                        .FirstOrDefault();
+                    
+                    // Calculate total hours including new task
+                    var totalHours = (lastShiftInWeek?.CumulativeWeeklyHours ?? 0) + newTaskDurationHours.Value;
+                    
+                    if (!caregiverData.TryGetValue(newTaskCaregiverId.Value, out var data))
+                        continue;
+                    
+                    if (totalHours > data.MaxWeeklyHours)
+                    {
+                        var weekEnd = weekStart.AddDays(6);
+                        
+                        // Get all dates in this week that are relevant (either from shifts or new task)
+                        var datesInWeek = new HashSet<DateTime>();
+                        
+                        // Add dates from existing shifts in this week
+                        datesInWeek.UnionWith(shifts
+                            .Where(s => s.CaregiverId == newTaskCaregiverId.Value && s.WeekStartDate == weekStart)
+                            .Select(s => s.Date));
+                        
+                        // Add dates from new task in this week
+                        datesInWeek.UnionWith(newTaskDates.Where(d =>
+                        {
+                            int daysSinceWeekStart = ((int)d.DayOfWeek - (int)WEEK_START_DAY + 7) % 7;
+                            return d.AddDays(-daysSinceWeekStart).Date == weekStart;
+                        }));
+                        
+                        // Create a conflict for each day in the week
+                        foreach (var date in datesInWeek.OrderBy(d => d))
+                        {
+                            conflicts.Add(new ConflictResult
+                            {
+                                Type = ConflictType.ExceedsWeeklyHourLimit,
+                                Description = $"Caregiver {data.CaregiverName} exceeds weekly limit for week {weekStart:yyyy-MM-dd} to {weekEnd:yyyy-MM-dd}: " +
+                                            $"{totalHours:F1} hours scheduled (max: {data.MaxWeeklyHours})",
+                                AffectedDate = date,
+                                CaregiverName = data.CaregiverName,
+                                Severity = "High"
+                            });
+                        }
+                    }
+                }
+            }
+            else
+            {
+                // No new task - check cumulative hours in existing shifts
+                // Group by caregiver and week, get the last shift (has cumulative total)
+                var weeklyTotals = shifts
+                    .GroupBy(s => new { s.CaregiverId, s.WeekStartDate })
+                    .Select(g => new
+                    {
+                        g.Key.CaregiverId,
+                        g.Key.WeekStartDate,
+                        TotalHours = g.OrderByDescending(s => s.Date).ThenByDescending(s => s.StartTime).First().CumulativeWeeklyHours
+                    });
+                
+                foreach (var weekly in weeklyTotals)
+                {
+                    if (!caregiverData.TryGetValue(weekly.CaregiverId, out var data))
+                        continue;
+                    
+                    if (weekly.TotalHours > data.MaxWeeklyHours)
+                    {
+                        var weekEnd = weekly.WeekStartDate.AddDays(6);
+                        
+                        // Get all dates in this week from existing shifts
+                        var datesInWeek = shifts
+                            .Where(s => s.CaregiverId == weekly.CaregiverId && s.WeekStartDate == weekly.WeekStartDate)
+                            .Select(s => s.Date)
+                            .Distinct()
+                            .OrderBy(d => d);
+                        
+                        // Create a conflict for each day in the week
+                        foreach (var date in datesInWeek)
+                        {
+                            conflicts.Add(new ConflictResult
+                            {
+                                Type = ConflictType.ExceedsWeeklyHourLimit,
+                                Description = $"Caregiver {data.CaregiverName} exceeds weekly limit for week {weekly.WeekStartDate:yyyy-MM-dd} to {weekEnd:yyyy-MM-dd}: " +
+                                            $"{weekly.TotalHours:F1} hours scheduled (max: {data.MaxWeeklyHours})",
+                                AffectedDate = date,
+                                CaregiverName = data.CaregiverName,
+                                Severity = "High"
+                            });
+                        }
+                    }
+                }
+            }
+            
+            return conflicts;
+        }
+    }
+
+    // ========================================
+    // LEGACY CONFLICT DETECTION SYSTEM
+    // ========================================
+    public static class ConflictDetectionEngine
+    {
+        private static BatchScheduleInfo LoadBatchScheduleInfo(NpgsqlConnection conn, ScheduleInfo schedule, UpdateRequest request)
+        {
+            var batchInfo = new BatchScheduleInfo { CaregiverName = schedule.CaregiverName };
+
+            // Calculate 7-day window around affected dates
+            var affectedDates = GetAffectedDates(schedule, request);
+            batchInfo.WindowStart = affectedDates.Min().AddDays(-7);
+            batchInfo.WindowEnd = affectedDates.Max().AddDays(7);
+
+            string sql = @"
+            WITH schedule_window AS (
+                SELECT s.schedule_id, c.client_name, cg.caregiver_name,
+                       s.start_date, s.end_date, sp.start_time, sp.end_time,
+                       sp.recurrence_rule, sp.service_type
+                FROM schedule s
+                JOIN schedule_pattern sp ON s.schedule_id = sp.schedule_id
+                JOIN client c ON s.client_id = c.client_id
+                JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
+                WHERE cg.caregiver_name = @caregiver_name
+                  AND s.end_date >= @window_start 
+                  AND s.start_date <= @window_end
+                  AND s.schedule_id != @exclude_schedule_id
+            ),
+            caregiver_data AS (
+                SELECT c.caregiver_id, c.caregiver_name,
+                       cc.max_daily_hours, cc.max_weekly_hours,
+                       cc.license_expiry, cc.insurance_expiry, cc.certification_expiry
+                FROM caregiver c
+                LEFT JOIN caregiver_constraints cc ON c.caregiver_id = cc.caregiver_id 
+                    AND cc.is_active = true
+                WHERE c.caregiver_name = @caregiver_name
+            ),
+            client_auth AS (
+                SELECT ca.client_id, c.client_name,
+                       ca.max_weekly_hours, ca.max_daily_hours,
+                       ca.authorization_start, ca.authorization_end,
+                       ca.total_authorized_hours
+                FROM client_authorization ca
+                JOIN client c ON ca.client_id = c.client_id
+                WHERE ca.is_active = true
+                  AND ca.authorization_end >= @window_start
+            ),
+            unavailability AS (
+                SELECT cu.start_date, cu.end_date, cu.start_time, cu.end_time, cu.reason
+                FROM caregiver_unavailability cu
+                JOIN caregiver c ON cu.caregiver_id = c.caregiver_id
+                WHERE c.caregiver_name = @caregiver_name
+                  AND cu.is_approved = true
+                  AND cu.end_date >= @window_start
+                  AND cu.start_date <= @window_end
+            )
+            SELECT *
+            FROM schedule_window, caregiver_data, client_auth, unavailability;
+        ";
+
+            using var cmd = new NpgsqlCommand(sql, conn);
+            cmd.Parameters.AddWithValue("@caregiver_name", schedule.CaregiverName);
+            cmd.Parameters.AddWithValue("@window_start", batchInfo.WindowStart);
+            cmd.Parameters.AddWithValue("@window_end", batchInfo.WindowEnd);
+            cmd.Parameters.AddWithValue("@exclude_schedule_id", schedule.ScheduleId);
+
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                // Load nearby schedules
+                batchInfo.NearbySchedules.Add(new ScheduleInfo
+                {
+                    ScheduleId = reader.GetInt32(reader.GetOrdinal("schedule_id")),
+                    ClientName = reader.GetString(reader.GetOrdinal("client_name")),
+                    CaregiverName = reader.GetString(reader.GetOrdinal("caregiver_name")),
+                    StartDate = reader.GetDateTime(reader.GetOrdinal("start_date")),
+                    EndDate = reader.GetDateTime(reader.GetOrdinal("end_date")),
+                    StartTime = reader.GetTimeSpan(reader.GetOrdinal("start_time")),
+                    EndTime = reader.GetTimeSpan(reader.GetOrdinal("end_time")),
+                    RecurrenceRule = reader.GetString(reader.GetOrdinal("recurrence_rule")),
+                    ServiceType = reader.IsDBNull(reader.GetOrdinal("service_type")) ? null : 
+                                reader.GetString(reader.GetOrdinal("service_type"))
+                });
+
+                // Set caregiver constraints (if not already set)
+                if (batchInfo.CaregiverConstraints.CaregiverName == string.Empty)
+                {
+                    batchInfo.CaregiverConstraints = new CaregiverConstraints
+                    {
+                        CaregiverName = reader.GetString(reader.GetOrdinal("caregiver_name")),
+                        MaxDailyHours = reader.IsDBNull(reader.GetOrdinal("max_daily_hours")) ? 16 : 
+                                       reader.GetInt32(reader.GetOrdinal("max_daily_hours")),
+                        MaxWeeklyHours = reader.IsDBNull(reader.GetOrdinal("max_weekly_hours")) ? 60 : 
+                                        reader.GetInt32(reader.GetOrdinal("max_weekly_hours")),
+                        LicenseExpiry = reader.IsDBNull(reader.GetOrdinal("license_expiry")) ? null : 
+                                       reader.GetDateTime(reader.GetOrdinal("license_expiry")),
+                        InsuranceExpiry = reader.IsDBNull(reader.GetOrdinal("insurance_expiry")) ? null : 
+                                         reader.GetDateTime(reader.GetOrdinal("insurance_expiry")),
+                        CertificationExpiry = reader.IsDBNull(reader.GetOrdinal("certification_expiry")) ? null : 
+                                        reader.GetDateTime(reader.GetOrdinal("certification_expiry"))
+                    };
+                }
+
+                // Add client authorizations (if not already present)
+                var clientAuth = new ClientAuthorization
+                {
+                    ClientName = reader.GetString(reader.GetOrdinal("client_name")),
+                    MaxWeeklyHours = reader.IsDBNull(reader.GetOrdinal("max_weekly_hours")) ? 168 : 
+                                    reader.GetInt32(reader.GetOrdinal("max_weekly_hours")),
+                    MaxDailyHours = reader.IsDBNull(reader.GetOrdinal("max_daily_hours")) ? 24 : 
+                                   reader.GetInt32(reader.GetOrdinal("max_daily_hours")),
+                    TotalAuthorizedHours = reader.IsDBNull(reader.GetOrdinal("total_authorized_hours")) ? 0 : 
+                                         reader.GetInt32(reader.GetOrdinal("total_authorized_hours")),
+                    AuthorizationStart = reader.IsDBNull(reader.GetOrdinal("authorization_start")) ? DateTime.MinValue : 
+                                       reader.GetDateTime(reader.GetOrdinal("authorization_start")),
+                    AuthorizationEnd = reader.IsDBNull(reader.GetOrdinal("authorization_end")) ? DateTime.MaxValue : 
+                                     reader.GetDateTime(reader.GetOrdinal("authorization_end"))
+                };
+
+                if (!batchInfo.ClientAuthorizations.Any(ca => ca.ClientName == clientAuth.ClientName))
+                {
+                    batchInfo.ClientAuthorizations.Add(clientAuth);
+                }
+            }
+
+            return batchInfo;
+        }
+
+        public static List<ConflictResult> DetectAllConflicts(NpgsqlConnection conn, UpdateRequest request)
+        {
+            var stopwatch = Stopwatch.StartNew();
+            var initialMemory = GC.GetTotalMemory(false);
+            var conflicts = new List<ConflictResult>();
+
             // Get affected schedule info
             var scheduleInfo = GetScheduleInfo(conn, request.ScheduleId);
             if (scheduleInfo == null)
@@ -1837,25 +3066,41 @@ class Program
             // Simulate the update to get new schedule details
             var updatedSchedule = SimulateUpdate(scheduleInfo, request);
             
-            // Calculate total occurrences that will be checked
-            var occurrences = RecurrenceMaterializer.Materialize(
-                updatedSchedule.StartDate, 
-                updatedSchedule.EndDate, 
-                updatedSchedule.RecurrenceRule);
+            // Load all batch data at once
+            var batchInfo = LoadBatchScheduleInfo(conn, updatedSchedule, request);
+            
+            // Get affected dates for materialization
+            var affectedDates = GetAffectedDates(updatedSchedule, request);
+            Console.WriteLine($"🔍 Checking conflicts for {affectedDates.Count} dates in window {batchInfo.WindowStart:yyyy-MM-dd} to {batchInfo.WindowEnd:yyyy-MM-dd}");
+
+            // Run all conflict checks using batch data
+            foreach (var date in affectedDates)
+            {
+                // Check for schedule overlaps
+                var dateOverlaps = batchInfo.NearbySchedules
+                    .Where(s => s.StartDate <= date && s.EndDate >= date)
+                    .Where(s => TimesOverlap(updatedSchedule.StartTime, updatedSchedule.EndTime, s.StartTime, s.EndTime));
                 
-            Console.WriteLine($"🔍 Starting update conflict detection for {occurrences.Count} occurrences...");
-            
-            // Get caregiver constraints
-            var caregiverName = request.NewCaregiverName ?? scheduleInfo.CaregiverName;
-            var constraints = GetCaregiverConstraints(conn, caregiverName);
-            
-            // Run all conflict checks
-            conflicts.AddRange(CheckScheduleOverlaps(conn, updatedSchedule, request));
-            conflicts.AddRange(CheckCaregiverCompliance(constraints, updatedSchedule));
-            conflicts.AddRange(CheckCaregiverAvailability(constraints, updatedSchedule, request));
-            conflicts.AddRange(CheckHourLimits(conn, constraints, updatedSchedule, request));
-            conflicts.AddRange(CheckAuthorizationLimits(conn, updatedSchedule, request));
-            
+                foreach (var overlap in dateOverlaps)
+                {
+                    conflicts.Add(new ConflictResult
+                    {
+                        Type = ConflictType.ScheduleOverlap,
+                        Description = $"Schedule overlaps with {overlap.ClientName} ({overlap.StartTime:hh\\:mm}-{overlap.EndTime:hh\\:mm})",
+                        AffectedDate = date,
+                        CaregiverName = updatedSchedule.CaregiverName,
+                        ClientName = overlap.ClientName,
+                        Severity = "High"
+                    });
+                }
+
+                // Check hours and other constraints
+                CheckDailyHourLimits(updatedSchedule, date, batchInfo, conflicts);
+                CheckWeeklyHourLimits(updatedSchedule, date, batchInfo, conflicts);
+                CheckComplianceStatus(updatedSchedule, date, batchInfo.CaregiverConstraints, conflicts);
+                CheckClientAuthorization(updatedSchedule, date, batchInfo.ClientAuthorizations, conflicts);
+            }
+
             // Calculate performance metrics
             stopwatch.Stop();
             var finalMemory = GC.GetTotalMemory(false);
@@ -1863,17 +3108,16 @@ class Program
             {
                 ExecutionTimeMs = stopwatch.ElapsedMilliseconds,
                 MemoryUsedBytes = Math.Max(0, finalMemory - initialMemory),
-                TotalOccurrencesChecked = occurrences.Count,
+                TotalOccurrencesChecked = affectedDates.Count,
                 ConflictsFound = conflicts.Count,
-                PhaseDescription = "Update Conflict Detection"
+                PhaseDescription = "Batch Conflict Detection"
             };
             
             metrics.PrintMetrics();
-            
             return conflicts;
         }
 
-        private static ScheduleInfo? GetScheduleInfo(NpgsqlConnection conn, int scheduleId)
+        private static ScheduleInfo GetScheduleInfo(NpgsqlConnection conn, int scheduleId)
         {
             string sql = @"
                 SELECT s.schedule_id, c.client_name, cg.caregiver_name, s.start_date, s.end_date,
@@ -1924,21 +3168,6 @@ class Program
             };
         }
 
-        private static CaregiverConstraints GetCaregiverConstraints(NpgsqlConnection conn, string caregiverName)
-        {
-            // For now, return default constraints
-            // In real implementation, this would query the database
-            return new CaregiverConstraints
-            {
-                CaregiverName = caregiverName,
-                MaxDailyHours = 16,
-                MaxWeeklyHours = 60,
-                LicenseExpiry = DateTime.Now.AddMonths(6), // Mock data
-                InsuranceExpiry = DateTime.Now.AddMonths(3),
-                CertificationExpiry = DateTime.Now.AddMonths(12)
-            };
-        }
-
         private static List<ConflictResult> CheckScheduleOverlaps(NpgsqlConnection conn, ScheduleInfo updatedSchedule, UpdateRequest request)
         {
             var conflicts = new List<ConflictResult>();
@@ -1957,7 +3186,7 @@ class Program
                     conflicts.Add(new ConflictResult
                     {
                         Type = ConflictType.ScheduleOverlap,
-                        Description = $"Caregiver {updatedSchedule.CaregiverName} has overlapping schedule with client {overlap.ClientName} from {overlap.StartTime} to {overlap.EndTime} on {date:yyyy-MM-dd}",
+                        Description = $"Caregiver {updatedSchedule.CaregiverName} has overlapping schedule with client {overlap.ClientName} from {overlap.StartTime:hh\\:mm} to {overlap.EndTime:hh\\:mm}",
                         AffectedDate = date,
                         CaregiverName = updatedSchedule.CaregiverName,
                         ClientName = overlap.ClientName,
@@ -2045,93 +3274,384 @@ class Program
             return start1 < end2 && start2 < end1;
         }
 
-        private static List<ConflictResult> CheckCaregiverCompliance(CaregiverConstraints constraints, ScheduleInfo schedule)
+        private static double GetCaregiverWeeklyHours(NpgsqlConnection conn, string caregiverName, DateTime targetDate)
         {
-            var conflicts = new List<ConflictResult>();
-            
-            // Check license expiry
-            if (constraints.LicenseExpiry.HasValue && constraints.LicenseExpiry.Value < schedule.EndDate)
-            {
-                conflicts.Add(new ConflictResult
-                {
-                    Type = ConflictType.CaregiverComplianceExpired,
-                    Description = $"Caregiver {constraints.CaregiverName} license expires on {constraints.LicenseExpiry.Value:yyyy-MM-dd}, but schedule extends to {schedule.EndDate:yyyy-MM-dd}",
-                    CaregiverName = constraints.CaregiverName,
-                    Severity = "High"
-                });
-            }
+            // Get the start of the week (Monday)
+            var startOfWeek = targetDate.AddDays(-(int)targetDate.DayOfWeek + 1);
+            var endOfWeek = startOfWeek.AddDays(6);
 
-            // Check insurance expiry
-            if (constraints.InsuranceExpiry.HasValue && constraints.InsuranceExpiry.Value < schedule.EndDate)
-            {
-                conflicts.Add(new ConflictResult
-                {
-                    Type = ConflictType.CaregiverComplianceExpired,
-                    Description = $"Caregiver {constraints.CaregiverName} insurance expires on {constraints.InsuranceExpiry.Value:yyyy-MM-dd}, but schedule extends to {schedule.EndDate:yyyy-MM-dd}",
-                    CaregiverName = constraints.CaregiverName,
-                    Severity = "High"
-                });
-            }
-
-            // Check certification expiry
-            if (constraints.CertificationExpiry.HasValue && constraints.CertificationExpiry.Value < schedule.EndDate)
-            {
-                conflicts.Add(new ConflictResult
-                {
-                    Type = ConflictType.CaregiverComplianceExpired,
-                    Description = $"Caregiver {constraints.CaregiverName} certification expires on {constraints.CertificationExpiry.Value:yyyy-MM-dd}, but schedule extends to {schedule.EndDate:yyyy-MM-dd}",
-                    CaregiverName = constraints.CaregiverName,
-                    Severity = "Medium"
-                });
-            }
-
-            return conflicts;
+            // This is a simplified implementation - in reality would query actual schedules
+            // For demo purposes, return a random number
+            var random = new Random(caregiverName.GetHashCode() + targetDate.DayOfYear);
+            return random.NextDouble() * 40; // Random hours between 0-40
         }
 
-        private static List<ConflictResult> CheckCaregiverAvailability(CaregiverConstraints constraints, ScheduleInfo schedule, UpdateRequest request)
+        private static CaregiverConstraints GetCaregiverProfile(NpgsqlConnection conn, string caregiverName)
         {
-            var conflicts = new List<ConflictResult>();
-            
-            // Check if caregiver is not preferred for this client
-            if (constraints.NotPreferredClients.Contains(schedule.ClientName))
+            string sql = @"
+            SELECT 
+                c.caregiver_id,
+                c.caregiver_name,
+                cc.max_daily_hours,
+                cc.max_weekly_hours,
+                cc.license_expiry,
+                cc.insurance_expiry,
+                cc.certification_expiry
+            FROM caregiver c
+            LEFT JOIN caregiver_constraints cc ON c.caregiver_id = cc.caregiver_id AND cc.is_active = TRUE
+            WHERE c.caregiver_name = @caregiver_name AND c.is_active = TRUE;
+        ";
+
+            using var cmd = new NpgsqlCommand(sql, conn);
+            cmd.Parameters.AddWithValue("@caregiver_name", caregiverName);
+            using var reader = cmd.ExecuteReader();
+
+            if (reader.Read())
             {
-                conflicts.Add(new ConflictResult
+                int caregiverId = reader.GetInt32(reader.GetOrdinal("caregiver_id"));
+                
+                var profile = new CaregiverConstraints
                 {
-                    Type = ConflictType.CaregiverNotPreferred,
-                    Description = $"Caregiver {constraints.CaregiverName} is not preferred for client {schedule.ClientName}",
-                    CaregiverName = constraints.CaregiverName,
-                    ClientName = schedule.ClientName,
-                    Severity = "Medium"
+                    CaregiverName = reader.GetString(reader.GetOrdinal("caregiver_name")),
+                    MaxDailyHours = reader.IsDBNull(reader.GetOrdinal("max_daily_hours")) ? 8 : reader.GetInt32(reader.GetOrdinal("max_daily_hours")),
+                    MaxWeeklyHours = reader.IsDBNull(reader.GetOrdinal("max_weekly_hours")) ? 40 : reader.GetInt32(reader.GetOrdinal("max_weekly_hours")),
+                    LicenseExpiry = reader.IsDBNull(reader.GetOrdinal("license_expiry")) ? null : reader.GetDateTime(reader.GetOrdinal("license_expiry")),
+                    InsuranceExpiry = reader.IsDBNull(reader.GetOrdinal("insurance_expiry")) ? null : reader.GetDateTime(reader.GetOrdinal("insurance_expiry")),
+                    CertificationExpiry = reader.IsDBNull(reader.GetOrdinal("certification_expiry")) ? null : reader.GetDateTime(reader.GetOrdinal("certification_expiry"))
+                };
+
+                reader.Close();
+
+                // Get unavailability periods
+                profile.UnavailablePeriods = GetCaregiverUnavailability(conn, caregiverId);
+                
+                // Get not preferred clients
+                profile.NotPreferredClients = GetNotPreferredClients(conn, caregiverId);
+
+                return profile;
+            }
+
+            // Return default if caregiver not found
+            return new CaregiverConstraints
+            {
+                CaregiverName = caregiverName,
+                MaxDailyHours = 8,
+                MaxWeeklyHours = 40,
+                UnavailablePeriods = new List<UnavailabilityPeriod>(),
+                NotPreferredClients = new List<string>()
+            };
+        }
+
+        static List<UnavailabilityPeriod> GetCaregiverUnavailability(NpgsqlConnection conn, int caregiverId)
+        {
+            var unavailabilityPeriods = new List<UnavailabilityPeriod>();
+            
+            string sql = @"
+                SELECT start_date, end_date, start_time, end_time, reason
+                FROM caregiver_unavailability 
+                WHERE caregiver_id = @caregiver_id 
+                  AND is_approved = TRUE
+                  AND end_date >= CURRENT_DATE
+                ORDER BY start_date;
+            ";
+
+            using var cmd = new NpgsqlCommand(sql, conn);
+            cmd.Parameters.AddWithValue("@caregiver_id", caregiverId);
+            using var reader = cmd.ExecuteReader();
+
+            while (reader.Read())
+            {
+                unavailabilityPeriods.Add(new UnavailabilityPeriod
+                {
+                    StartDate = reader.GetDateTime(reader.GetOrdinal("start_date")),
+                    EndDate = reader.GetDateTime(reader.GetOrdinal("end_date")),
+                    StartTime = reader.IsDBNull(reader.GetOrdinal("start_time")) ? null : reader.GetTimeSpan(reader.GetOrdinal("start_time")),
+                    EndTime = reader.IsDBNull(reader.GetOrdinal("end_time")) ? null : reader.GetTimeSpan(reader.GetOrdinal("end_time")),
+                    Reason = reader.IsDBNull(reader.GetOrdinal("reason")) ? string.Empty : reader.GetString(reader.GetOrdinal("reason"))
                 });
             }
 
-            // Check unavailability periods
-            var affectedDates = GetAffectedDates(schedule, request);
-            foreach (var date in affectedDates)
-            {
-                foreach (var period in constraints.UnavailablePeriods)
-                {
-                    if (date >= period.StartDate && date <= period.EndDate)
-                    {
-                        // Check time overlap if period has specific times
-                        bool timeConflict = true;
-                        if (period.StartTime.HasValue && period.EndTime.HasValue)
-                        {
-                            timeConflict = TimePeriodsOverlap(schedule.StartTime, schedule.EndTime, 
-                                period.StartTime.Value, period.EndTime.Value);
-                        }
+            return unavailabilityPeriods;
+        }
 
-                        if (timeConflict)
+        static List<string> GetNotPreferredClients(NpgsqlConnection conn, int caregiverId)
+        {
+            var notPreferredClients = new List<string>();
+            
+            string sql = @"
+                SELECT c.client_name
+                FROM caregiver_client_preferences ccp
+                JOIN client c ON ccp.client_id = c.client_id
+                WHERE ccp.caregiver_id = @caregiver_id 
+                  AND ccp.preference_type = 'NOT_PREFERRED';
+            ";
+
+            using var cmd = new NpgsqlCommand(sql, conn);
+            cmd.Parameters.AddWithValue("@caregiver_id", caregiverId);
+            using var reader = cmd.ExecuteReader();
+
+            while (reader.Read())
+            {
+                notPreferredClients.Add(reader.GetString(reader.GetOrdinal("client_name")));
+            }
+
+            return notPreferredClients;
+        }
+
+        static List<UnavailabilityPeriod> GetCaregiverUnavailability(string caregiverName)
+        {
+            // This method is kept for backward compatibility with test methods
+            // In production, use GetCaregiverUnavailability(conn, caregiverId) instead
+            return caregiverName.ToLower() switch
+            {
+                "ravi" => new List<UnavailabilityPeriod>
+                {
+                    new() { StartDate = new DateTime(2025, 11, 15), EndDate = new DateTime(2025, 11, 17), Reason = "Personal leave" }
+                },
+                _ => new List<UnavailabilityPeriod>()
+            };
+        }
+
+        // Test method for demo purposes - creates fake profile when no database connection
+        static CaregiverConstraints GetCaregiverProfileForTesting(string caregiverName)
+        {
+            return caregiverName.ToLower() switch
+            {
+                "ravi" => new CaregiverConstraints
+                {
+                    CaregiverName = "ravi",
+                    MaxDailyHours = 12,
+                    MaxWeeklyHours = 50,
+                    LicenseExpiry = new DateTime(2025, 12, 31),
+                    InsuranceExpiry = new DateTime(2026, 6, 30),
+                    UnavailablePeriods = new List<UnavailabilityPeriod>
+                    {
+                        new() { StartDate = new DateTime(2025, 11, 15), EndDate = new DateTime(2025, 11, 17), Reason = "Personal leave" }
+                    },
+                    NotPreferredClients = new List<string> { "difficult_client" }
+                },
+                "alice" => new CaregiverConstraints
+                {
+                    CaregiverName = "alice",
+                    MaxDailyHours = 10,
+                    MaxWeeklyHours = 40,
+                    LicenseExpiry = new DateTime(2025, 11, 5), // Expired!
+                    InsuranceExpiry = new DateTime(2026, 3, 15),
+                    UnavailablePeriods = new List<UnavailabilityPeriod>(),
+                    NotPreferredClients = new List<string>()
+                },
+                _ => new CaregiverConstraints
+                {
+                    CaregiverName = caregiverName,
+                    MaxDailyHours = 8,
+                    MaxWeeklyHours = 40,
+                    LicenseExpiry = new DateTime(2026, 12, 31),
+                    InsuranceExpiry = new DateTime(2026, 12, 31),
+                    UnavailablePeriods = new List<UnavailabilityPeriod>(),
+                    NotPreferredClients = new List<string>()
+                }
+            };
+        }
+
+        // DEBUG AND TEST METHODS
+        static void DebugTestMethod()
+        {
+            Console.WriteLine("\n=== Debug Test Method ===");
+            Console.WriteLine("🔧 Testing conflict detection logic...");
+
+            // Test sample data
+            var testSchedule = new NewScheduleRequest
+            {
+                ClientName = "Test Client",
+                CaregiverName = "alice", // This caregiver has expired license
+                StartDate = new DateTime(2025, 11, 10),
+                EndDate = new DateTime(2025, 11, 15),
+                StartTime = new TimeSpan(8, 0, 0),
+                EndTime = new TimeSpan(20, 0, 0), // 12-hour shift
+                RecurrenceRule = "2 1 0", // Daily
+                ServiceType = "Physical Therapy"
+            };
+
+            Console.WriteLine($"Testing schedule for: {testSchedule.CaregiverName}");
+            Console.WriteLine($"Client: {testSchedule.ClientName}");
+            Console.WriteLine($"Period: {testSchedule.StartDate:yyyy-MM-dd} to {testSchedule.EndDate:yyyy-MM-dd}");
+            Console.WriteLine($"Time: {testSchedule.StartTime:hh\\:mm} - {testSchedule.EndTime:hh\\:mm}");
+            Console.WriteLine($"Rule: {testSchedule.RecurrenceRule}");
+
+            // Test materialization
+            var occurrences = RecurrenceMaterializer.Materialize(
+                testSchedule.StartDate, 
+                testSchedule.EndDate, 
+                testSchedule.RecurrenceRule);
+
+            Console.WriteLine($"📅 Materialized {occurrences.Count} occurrences:");
+            foreach (var date in occurrences)
+            {
+                Console.WriteLine($"  - {date:yyyy-MM-dd} ({date.DayOfWeek})");
+            }
+
+            // Test conflict detection without database
+            var conflicts = TestConflictDetection(testSchedule);
+            
+            if (conflicts.Any())
+            {
+                Console.WriteLine($"\n⚠️ Found {conflicts.Count} conflicts:");
+                foreach (var conflict in conflicts.OrderBy(c => c.Date).ThenBy(c => c.Severity))
+                {
+                    string severityIcon = conflict.Severity switch
+                    {
+                        "Critical" => "🔴",
+                        "High" => "🟠", 
+                        "Medium" => "🟡",
+                        "Low" => "🟢",
+                        _ => "⚪"
+                    };
+                    Console.WriteLine($"  {severityIcon} [{conflict.Type}] {conflict.Description} ({conflict.Date:MM-dd})");
+                }
+            }
+            else
+            {
+                Console.WriteLine("\n✅ No conflicts detected.");
+            }
+
+            Console.WriteLine("\n🔧 Debug test completed.");
+        }
+
+        static void TestInsertScheduleFlow()
+        {
+            Console.WriteLine("\n=== Test Insert Schedule Flow (No Database) ===");
+            Console.WriteLine("This is a demo mode for testing conflict detection logic.");
+            
+            // Simulate user input
+            Console.Write("Enter client name: ");
+            string clientName = Console.ReadLine() ?? "Test Client";
+
+            Console.Write("Enter caregiver name (try 'alice' for expired license or 'ravi' for unavailability): ");
+            string caregiverName = Console.ReadLine() ?? "alice";
+
+            Console.Write("Enter start date (yyyy-MM-dd): ");
+            DateTime startDate = DateTime.TryParse(Console.ReadLine(), out var sd) ? sd : new DateTime(2025, 11, 10);
+
+            Console.Write("Enter end date (yyyy-MM-dd): ");
+            DateTime endDate = DateTime.TryParse(Console.ReadLine(), out var ed) ? ed : new DateTime(2025, 11, 15);
+
+            Console.Write("Enter start time (HH:mm): ");
+            TimeSpan startTime = TimeSpan.TryParse(Console.ReadLine(), out var st) ? st : new TimeSpan(8, 0, 0);
+
+            Console.Write("Enter end time (HH:mm): ");
+            TimeSpan endTime = TimeSpan.TryParse(Console.ReadLine(), out var et) ? et : new TimeSpan(20, 0, 0);
+
+            Console.Write("Enter recurrence rule (e.g., '2 1 0'): ");
+            string recurrenceRule = Console.ReadLine() ?? "2 1 0";
+
+            var testSchedule = new NewScheduleRequest
+            {
+                ClientName = clientName,
+                CaregiverName = caregiverName,
+                StartDate = startDate,
+                EndDate = endDate,
+                StartTime = startTime,
+                EndTime = endTime,
+                RecurrenceRule = recurrenceRule,
+                ServiceType = "Test Service"
+            };
+
+            Console.WriteLine("\n🔍 Checking for conflicts...");
+            var conflicts = TestConflictDetection(testSchedule);
+
+            if (conflicts.Any())
+            {
+                Console.WriteLine($"\n⚠️ Found {conflicts.Count} potential conflicts:");
+                Console.WriteLine(new string('=', 60));
+
+                var conflictsByDate = conflicts.GroupBy(c => c.Date.Date).OrderBy(g => g.Key);
+
+                foreach (var dateGroup in conflictsByDate)
+                {
+                    Console.WriteLine($"\n📅 {dateGroup.Key:yyyy-MM-dd} ({dateGroup.Key.DayOfWeek}):");
+                    foreach (var conflict in dateGroup.OrderBy(c => c.Severity))
+                    {
+                        string severityIcon = conflict.Severity switch
                         {
-                            conflicts.Add(new ConflictResult
-                            {
-                                Type = ConflictType.CaregiverNotAvailable,
-                                Description = $"Caregiver {constraints.CaregiverName} is not available on {date:yyyy-MM-dd} ({period.Reason})",
-                                AffectedDate = date,
-                                CaregiverName = constraints.CaregiverName,
-                                Severity = "High"
-                            });
-                        }
+                            "Critical" => "🔴",
+                            "High" => "🟠",
+                            "Medium" => "🟡",
+                            "Low" => "🟢",
+                            _ => "⚪"
+                        };
+                        Console.WriteLine($"  {severityIcon} [{conflict.Type}] {conflict.Description}");
+                    }
+                }
+
+                Console.WriteLine(new string('=', 60));
+                Console.WriteLine("In a real scenario, you would choose to ignore or cancel here.");
+            }
+            else
+            {
+                Console.WriteLine("✅ No conflicts detected.");
+            }
+
+            Console.WriteLine("\n✅ Test completed successfully!");
+        }
+
+        static List<ScheduleConflict> TestConflictDetection(NewScheduleRequest newSchedule)
+        {
+            var conflicts = new List<ScheduleConflict>();
+
+            // Materialize the schedule
+            var occurrences = RecurrenceMaterializer.Materialize(
+                newSchedule.StartDate,
+                newSchedule.EndDate, 
+                newSchedule.RecurrenceRule);
+
+            foreach (var occurrenceDate in occurrences)
+            {
+                // Test compliance conflicts
+                var caregiverProfile = GetCaregiverProfileForTesting(newSchedule.CaregiverName);
+
+                if (caregiverProfile.LicenseExpiry.HasValue && occurrenceDate > caregiverProfile.LicenseExpiry.Value)
+                {
+                    conflicts.Add(new ScheduleConflict
+                    {
+                        Type = "CaregiverComplianceExpired",
+                        Description = $"License expired on {caregiverProfile.LicenseExpiry.Value:yyyy-MM-dd}",
+                        Date = occurrenceDate,
+                        CaregiverName = newSchedule.CaregiverName,
+                        ClientName = newSchedule.ClientName,
+                        Severity = "Critical"
+                    });
+                }
+
+                // Test hour limits
+                var shiftHours = (newSchedule.EndTime - newSchedule.StartTime).TotalHours;
+                if (shiftHours > caregiverProfile.MaxDailyHours)
+                {
+                    conflicts.Add(new ScheduleConflict
+                    {
+                        Type = "ExceedsDailyHourLimit",
+                        Description = $"Shift duration ({shiftHours:F1}h) exceeds daily limit ({caregiverProfile.MaxDailyHours}h)",
+                        Date = occurrenceDate,
+                        CaregiverName = newSchedule.CaregiverName,
+                        ClientName = newSchedule.ClientName,
+                        Severity = "Medium"
+                    });
+                }
+
+                // Test unavailability
+                foreach (var unavailable in caregiverProfile.UnavailablePeriods)
+                {
+                    if (occurrenceDate.Date >= unavailable.StartDate.Date && 
+                        occurrenceDate.Date <= unavailable.EndDate.Date)
+                    {
+                        conflicts.Add(new ScheduleConflict
+                        {
+                            Type = "CaregiverNotAvailable",
+                            Description = $"Caregiver unavailable ({unavailable.Reason})",
+                            Date = occurrenceDate,
+                            CaregiverName = newSchedule.CaregiverName,
+                            ClientName = newSchedule.ClientName,
+                            Severity = "Medium"
+                        });
                     }
                 }
             }
@@ -2139,42 +3659,114 @@ class Program
             return conflicts;
         }
 
-        private static List<ConflictResult> CheckHourLimits(NpgsqlConnection conn, CaregiverConstraints constraints, ScheduleInfo schedule, UpdateRequest request)
+        // Batch helpers (used by DetectAllConflicts)
+        private static void CheckDailyHourLimits(ScheduleInfo schedule, DateTime date, BatchScheduleInfo batchInfo, List<ConflictResult> conflicts)
         {
-            var conflicts = new List<ConflictResult>();
-            
-            // Calculate hours for this schedule
-            var scheduleHours = (schedule.EndTime - schedule.StartTime).TotalHours;
-            
-            // Check daily hour limits
-            if (scheduleHours > constraints.MaxDailyHours)
+            // base schedule hours
+            var dailyHours = (schedule.EndTime - schedule.StartTime).TotalHours;
+
+            // Sum hours for other schedules occurring on the same date
+            dailyHours += batchInfo.NearbySchedules
+                .Where(s => s.StartDate <= date && s.EndDate >= date)
+                .Sum(s => (s.EndTime - s.StartTime).TotalHours);
+
+            if (dailyHours > batchInfo.CaregiverConstraints.MaxDailyHours)
             {
                 conflicts.Add(new ConflictResult
                 {
                     Type = ConflictType.ExceedsDailyHourLimit,
-                    Description = $"Schedule hours ({scheduleHours:F1}) exceed caregiver {constraints.CaregiverName} daily limit of {constraints.MaxDailyHours} hours",
-                    CaregiverName = constraints.CaregiverName,
+                    Description = $"Daily hours ({dailyHours:F1}) exceed limit of {batchInfo.CaregiverConstraints.MaxDailyHours}",
+                    AffectedDate = date,
+                    CaregiverName = schedule.CaregiverName,
+                    Severity = "High"
+                });
+            }
+        }
+
+        private static void CheckWeeklyHourLimits(ScheduleInfo schedule, DateTime date, BatchScheduleInfo batchInfo, List<ConflictResult> conflicts)
+        {
+            // Determine week range (Monday..Sunday)
+            var weekStart = date.AddDays(-(int)date.DayOfWeek + 1);
+            var weekEnd = weekStart.AddDays(6);
+
+            var weeklyHours = (schedule.EndTime - schedule.StartTime).TotalHours;
+
+            // Sum hours for schedules that intersect the week
+            weeklyHours += batchInfo.NearbySchedules
+                .Where(s => s.StartDate <= weekEnd && s.EndDate >= weekStart)
+                .Sum(s => (s.EndTime - s.StartTime).TotalHours);
+
+            if (weeklyHours > batchInfo.CaregiverConstraints.MaxWeeklyHours)
+            {
+                conflicts.Add(new ConflictResult
+                {
+                    Type = ConflictType.ExceedsWeeklyHourLimit,
+                    Description = $"Weekly hours ({weeklyHours:F1}) exceed limit of {batchInfo.CaregiverConstraints.MaxWeeklyHours}",
+                    AffectedDate = date,
+                    CaregiverName = schedule.CaregiverName,
+                    Severity = "High"
+                });
+            }
+        }
+
+        private static void CheckComplianceStatus(ScheduleInfo schedule, DateTime date, CaregiverConstraints constraints, List<ConflictResult> conflicts)
+        {
+            if (constraints.LicenseExpiry.HasValue && date > constraints.LicenseExpiry.Value)
+            {
+                conflicts.Add(new ConflictResult
+                {
+                    Type = ConflictType.CaregiverComplianceExpired,
+                    Description = $"License expires on {constraints.LicenseExpiry.Value:yyyy-MM-dd}",
+                    AffectedDate = date,
+                    CaregiverName = schedule.CaregiverName,
+                    Severity = "Critical"
+                });
+            }
+
+            if (constraints.InsuranceExpiry.HasValue && date > constraints.InsuranceExpiry.Value)
+            {
+                conflicts.Add(new ConflictResult
+                {
+                    Type = ConflictType.CaregiverComplianceExpired,
+                    Description = $"Insurance expires on {constraints.InsuranceExpiry.Value:yyyy-MM-dd}",
+                    AffectedDate = date,
+                    CaregiverName = schedule.CaregiverName,
+                    Severity = "High"
+                });
+            }
+        }
+
+        private static void CheckClientAuthorization(ScheduleInfo schedule, DateTime date, List<ClientAuthorization> authorizations, List<ConflictResult> conflicts)
+        {
+            var auth = authorizations.FirstOrDefault(a => a.ClientName == schedule.ClientName);
+            if (auth == null) return;
+
+            if (date < auth.AuthorizationStart || date > auth.AuthorizationEnd)
+            {
+                conflicts.Add(new ConflictResult
+                {
+                    Type = ConflictType.AuthorizationLimitExceeded,
+                    Description = $"Date outside authorization period ({auth.AuthorizationStart:yyyy-MM-dd} to {auth.AuthorizationEnd:yyyy-MM-dd})",
+                    AffectedDate = date,
+                    CaregiverName = schedule.CaregiverName,
+                    ClientName = schedule.ClientName,
                     Severity = "High"
                 });
             }
 
-            // TODO: Check weekly hour limits by aggregating all schedules for the week
-            // This would require querying all schedules for the caregiver in affected weeks
-
-            return conflicts;
-        }
-
-        private static List<ConflictResult> CheckAuthorizationLimits(NpgsqlConnection conn, ScheduleInfo schedule, UpdateRequest request)
-        {
-            var conflicts = new List<ConflictResult>();
-            
-            // TODO: Implement authorization limit checking
-            // This would require:
-            // 1. Getting client authorization details
-            // 2. Calculating total hours for the authorization period
-            // 3. Checking against limits
-
-            return conflicts;
+            var scheduleHours = (schedule.EndTime - schedule.StartTime).TotalHours;
+            if (scheduleHours > auth.MaxDailyHours)
+            {
+                conflicts.Add(new ConflictResult
+                {
+                    Type = ConflictType.AuthorizationLimitExceeded,
+                    Description = $"Hours ({scheduleHours:F1}) exceed client's daily limit ({auth.MaxDailyHours})",
+                    AffectedDate = date,
+                    CaregiverName = schedule.CaregiverName,
+                    ClientName = schedule.ClientName,
+                    Severity = "High"
+                });
+            }
         }
     }
 
