@@ -1,0 +1,90 @@
+---- Clean up ravi's incorrect schedule patterns
+---- Run this to fix the database
+
+---- First, let's see what we have
+--SELECT 
+--    sp.pattern_id,
+--    sp.schedule_id,
+--    c.client_name,
+--    sp.start_date,
+--    sp.end_date,
+--    sp.recurrence_rule,
+--    'BEFORE CLEANUP' as status
+--FROM schedule_pattern sp
+--JOIN schedule s ON sp.schedule_id = s.schedule_id
+--JOIN client c ON s.client_id = c.client_id
+--JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
+--WHERE cg.caregiver_name = 'ravi'
+--ORDER BY sp.pattern_id;
+
+---- Clean up - Delete all ravi's patterns first
+--DELETE FROM schedule_pattern sp
+--USING schedule s, caregiver cg
+--WHERE sp.schedule_id = s.schedule_id
+--  AND sp.caregiver_id = cg.caregiver_id
+--  AND cg.caregiver_name = 'ravi';
+
+---- Also clean up any orphaned schedules
+--DELETE FROM schedule s
+--USING client c
+--WHERE s.client_id = c.client_id
+--  AND c.client_name = 'Suman'  -- assuming this is the test client
+--  AND NOT EXISTS (
+--    SELECT 1 FROM schedule_pattern sp WHERE sp.schedule_id = s.schedule_id
+--  );
+
+---- Now recreate the correct patterns
+---- First, insert a proper schedule
+--INSERT INTO schedule (client_id, start_date, end_date, recurrence_rule, created_on)
+--SELECT 
+--    c.client_id,
+--    '2025-01-01'::date,
+--    '2029-12-31'::date,
+--    '2 1 0',  -- This will be split into multiple patterns
+--    NOW()
+--FROM client c 
+--WHERE c.client_name = 'Suman'  -- or your actual client name
+--RETURNING schedule_id;
+
+---- Get the schedule_id from the insert above, then insert correct patterns
+---- Pattern 1: Daily from Jan 1-10
+--INSERT INTO schedule_pattern (schedule_id, caregiver_id, start_date, end_date, start_time, end_time, recurrence_rule)
+--SELECT 
+--    (SELECT MAX(schedule_id) FROM schedule), -- Get the just-inserted schedule
+--    cg.caregiver_id,
+--    '2025-01-01'::date,
+--    '2025-01-10'::date,
+--    '08:00:00'::time,
+--    '09:00:00'::time,
+--    '2 1 0'  -- Daily
+--FROM caregiver cg
+--WHERE cg.caregiver_name = 'ravi';
+
+---- Pattern 2: Every 2 days from Jan 11 to end
+--INSERT INTO schedule_pattern (schedule_id, caregiver_id, start_date, end_date, start_time, end_time, recurrence_rule)
+--SELECT 
+--    (SELECT MAX(schedule_id) FROM schedule), -- Get the just-inserted schedule
+--    cg.caregiver_id,
+--    '2025-01-11'::date,
+--    '2029-12-31'::date,
+--    '08:00:00'::time,
+--    '09:00:00'::time,
+--    '2 2 0'  -- Every 2 days
+--FROM caregiver cg
+--WHERE cg.caregiver_name = 'ravi';
+
+---- Verify the cleanup worked
+--SELECT 
+--    sp.pattern_id,
+--    sp.schedule_id,
+--    c.client_name,
+--    sp.start_date,
+--    sp.end_date,
+--    sp.recurrence_rule,
+--    'AFTER CLEANUP' as status
+--FROM schedule_pattern sp
+--JOIN schedule s ON sp.schedule_id = s.schedule_id
+--JOIN client c ON s.client_id = c.client_id
+--JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
+--WHERE cg.caregiver_name = 'ravi'
+--ORDER BY sp.start_date;

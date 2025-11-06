@@ -1,0 +1,29 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Debug RecurrenceProblemSolution",
+            "type": "coreclr",
+            "request": "launch",
+            "preLaunchTask": "build",
+            "program": "${workspaceFolder}/RecurrenceProblemSolution/bin/Debug/net8.0/RecurrenceProblemSolution.dll",
+            "args": [],
+            "cwd": "${workspaceFolder}/RecurrenceProblemSolution",
+            "console": "integratedTerminal",
+            "stopAtEntry": false,
+            "justMyCode": true
+        },
+        {
+            "name": "Debug RecurrenceProblemSolution (External Terminal)",
+            "type": "coreclr",
+            "request": "launch",
+            "preLaunchTask": "build",
+            "program": "${workspaceFolder}/RecurrenceProblemSolution/bin/Debug/net8.0/RecurrenceProblemSolution.dll",
+            "args": [],
+            "cwd": "${workspaceFolder}/RecurrenceProblemSolution",
+            "console": "externalTerminal",
+            "stopAtEntry": false,
+            "justMyCode": true
+        }
+    ]
+}

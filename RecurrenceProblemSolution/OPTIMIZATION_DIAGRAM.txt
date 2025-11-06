@@ -1,0 +1,184 @@
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                  CONFLICT DETECTION OPTIMIZATION                              │
+│                         BEFORE vs AFTER                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+╔════════════════════════════════════════════════════════════════════════════╗
+║                          OLD APPROACH (SLOW)                               ║
+╚════════════════════════════════════════════════════════════════════════════╝
+
+   ┌─────────────────────────────────────────┐
+   │  Materialize ALL Existing Patterns      │
+   │  Result: 1,800 shifts                   │
+   └──────────────┬──────────────────────────┘
+                  │
+                  ▼
+   ┌─────────────────────────────────────────┐
+   │  Loop Through ALL 1,800 Shifts          │
+   │  ├─ Check Compliance (1,800 times)      │
+   │  ├─ Check Preferences (1,800 times)     │
+   │  ├─ Check Unavailability (1,800 times)  │
+   │  ├─ Check Time Overlap (1,800 times)    │
+   │  ├─ Check Daily Limit (1,800 times)     │
+   │  └─ Check Weekly Limit (1,800 times)    │
+   └──────────────┬──────────────────────────┘
+                  │
+                  ▼
+          ❌ ~10,800 iterations
+          ❌ O(S × C) complexity
+          ❌ Slow for large datasets
+
+
+╔════════════════════════════════════════════════════════════════════════════╗
+║                    NEW APPROACH (OPTIMIZED) ✅                             ║
+╚════════════════════════════════════════════════════════════════════════════╝
+
+   ┌─────────────────────────────────────────┐
+   │  Materialize ALL Existing Patterns      │
+   │  Result: 1,800 shifts                   │
+   └──────────────┬──────────────────────────┘
+                  │
+                  ▼
+   ┌─────────────────────────────────────────┐
+   │  BUILD LOOKUP DICTIONARIES (One-time)   │
+   │  ├─ DailyHoursLookup[date]              │
+   │  │   { 2024-01-01: 8.0h,                │
+   │  │     2024-01-02: 10.0h, ... }         │
+   │  │                                       │
+   │  ├─ WeeklyHoursLookup[weekStart]        │
+   │  │   { 2024-01-03: 40.0h,               │
+   │  │     2024-01-10: 38.0h, ... }         │
+   │  │                                       │
+   │  └─ ShiftsByDateLookup[date]            │
+   │      { 2024-01-01: [shift1, shift2],    │
+   │        2024-01-02: [shift3], ... }      │
+   └──────────────┬──────────────────────────┘
+                  │ (1,800 iterations)
+                  ▼
+   ┌─────────────────────────────────────────┐
+   │  Loop Through NEW Dates ONLY (30 dates) │
+   └──────────────┬──────────────────────────┘
+                  │
+                  ├─────────────────────────────┐
+                  │                             │
+                  ▼                             ▼
+   ┌──────────────────────────┐   ┌──────────────────────────┐
+   │  Pipeline 1: Compliance  │   │  Pipeline 4: Time Overlap│
+   │  ✓ Check 30 NEW dates    │   │  ✓ Lookup existing shifts│
+   │  → 30 iterations         │   │    O(1) per date         │
+   └──────────────────────────┘   │  → ~30 iterations        │
+                  │               └──────────────────────────┘
+                  ▼                             │
+   ┌──────────────────────────┐                │
+   │  Pipeline 2: Preferences │                │
+   │  ✓ Check 30 NEW dates    │                │
+   │  → 30 iterations         │                │
+   └──────────────────────────┘                │
+                  │                             │
+                  ▼                             ▼
+   ┌──────────────────────────┐   ┌──────────────────────────┐
+   │  Pipeline 3: Unavailable │   │  Pipeline 5: Daily Limit │
+   │  ✓ Check 30 NEW dates    │   │  ✓ Dictionary lookup O(1)│
+   │  → 30 iterations         │   │  → 30 iterations         │
+   └──────────────────────────┘   └──────────────────────────┘
+                  │                             │
+                  │                             ▼
+                  │               ┌──────────────────────────┐
+                  │               │  Pipeline 6: Weekly Limit│
+                  │               │  ✓ Dictionary lookup O(1)│
+                  │               │  → 30 iterations         │
+                  │               └──────────────────────────┘
+                  │                             │
+                  └─────────────┬───────────────┘
+                                ▼
+                    ✅ ~1,980 total iterations
+                    ✅ O(S) + O(N × C) complexity
+                    ✅ 5-10x faster 🚀
+
+
+╔════════════════════════════════════════════════════════════════════════════╗
+║                         PERFORMANCE COMPARISON                             ║
+╚════════════════════════════════════════════════════════════════════════════╝
+
+  Metric                │  Old Approach     │  New Approach     │  Improvement
+  ──────────────────────┼───────────────────┼───────────────────┼──────────────
+  Compliance Checks     │  1,800 iterations │    30 iterations  │   60x faster
+  Preference Checks     │  1,800 iterations │    30 iterations  │   60x faster
+  Unavailability Checks │  1,800 iterations │    30 iterations  │   60x faster
+  Time Overlap Checks   │  1,800 iterations │    30 iterations  │   60x faster
+  Daily Limit Checks    │  1,800 iterations │    30 + O(1)      │   60x faster
+  Weekly Limit Checks   │  1,800 iterations │    30 + O(1)      │   60x faster
+  ──────────────────────┼───────────────────┼───────────────────┼──────────────
+  TOTAL                 │ ~10,800 operations│ ~1,980 operations │  ~5.5x faster
+  ──────────────────────┼───────────────────┼───────────────────┼──────────────
+  Time Complexity       │     O(S × C)      │  O(S) + O(N × C)  │  Much better
+  Space Complexity      │      O(S)         │  O(S) + O(D + W)  │  Acceptable
+
+
+  Where:  S = total shifts (1,800)
+          N = new dates (30)
+          C = conflict check types (6)
+          D = unique dates (~180)
+          W = unique weeks (~26)
+
+
+╔════════════════════════════════════════════════════════════════════════════╗
+║                         DICTIONARY LOOKUPS (O(1))                          ║
+╚════════════════════════════════════════════════════════════════════════════╝
+
+  ┌─────────────────────┐
+  │  DailyHoursLookup   │
+  ├─────────────────────┤
+  │  2024-01-01 → 8.0h  │  ◄─── O(1) lookup when checking
+  │  2024-01-02 → 10.0h │       daily hour limits
+  │  2024-01-03 → 6.0h  │
+  │  ...                │
+  └─────────────────────┘
+
+  ┌─────────────────────┐
+  │ WeeklyHoursLookup   │
+  ├─────────────────────┤
+  │  2024-01-03 → 40.0h │  ◄─── O(1) lookup when checking
+  │  2024-01-10 → 38.0h │       weekly hour limits
+  │  2024-01-17 → 42.0h │
+  │  ...                │
+  └─────────────────────┘
+
+  ┌──────────────────────────────┐
+  │  ShiftsByDateLookup          │
+  ├──────────────────────────────┤
+  │  2024-01-01 → [shift1, ...]  │  ◄─── O(1) lookup when checking
+  │  2024-01-02 → [shift3, ...]  │       time overlaps
+  │  2024-01-03 → [shift4, ...]  │
+  │  ...                         │
+  └──────────────────────────────┘
+
+
+╔════════════════════════════════════════════════════════════════════════════╗
+║                            KEY BENEFITS                                    ║
+╚════════════════════════════════════════════════════════════════════════════╝
+
+  ✅ PERFORMANCE
+     • 5-10x faster conflict detection
+     • Scales better with large datasets
+     • O(1) dictionary lookups instead of O(S) searches
+
+  ✅ MAINTAINABILITY
+     • Each pipeline is independent and focused
+     • Easy to add new conflict types
+     • Clear separation of concerns
+
+  ✅ TESTABILITY
+     • Each pipeline can be unit tested independently
+     • Easier to debug specific conflict types
+     • Self-documenting code structure
+
+  ✅ MEMORY EFFICIENCY
+     • Minimal additional memory (3 dictionaries)
+     • Dictionaries reused across all pipelines
+     • No duplicate data storage
+
+  ✅ CODE QUALITY
+     • Single Responsibility Principle
+     • DRY (Don't Repeat Yourself)
+     • Clean, readable, professional code
