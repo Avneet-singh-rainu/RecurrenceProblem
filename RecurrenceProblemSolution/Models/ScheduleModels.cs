@@ -52,6 +52,23 @@ namespace RecurrenceProblemSolution.Models
         public string? ServiceType { get; set; }
         public string CaregiverName { get; set; } = string.Empty;
     }
+
+    // Pattern-specific information (used in UpdateService)
+    public class PatternInfo
+    {
+        public int PatternId { get; set; }
+        public int ScheduleId { get; set; }
+        public string ClientName { get; set; } = string.Empty;
+        public string CaregiverName { get; set; } = string.Empty;
+        public int CaregiverId { get; set; }
+        public DateTime StartDate { get; set; }
+        public DateTime EndDate { get; set; }
+        public TimeSpan StartTime { get; set; }
+        public TimeSpan EndTime { get; set; }
+        public string RecurrenceRule { get; set; } = string.Empty;
+        public string? ServiceType { get; set; }
+    }
+
     public class UnavailabilityPeriod
     {
         public DateTime StartDate { get; set; }

@@ -11,6 +11,10 @@ namespace RecurrenceProblemSolution.Services
     {
         private const int WEEKLY_THRESHOLD_DAYS = 7;
         private static readonly DayOfWeek WEEK_START_DAY = DayOfWeek.Wednesday;
+
+        // Get caregiver's home location for distance calculations
+        static string caregiverHomeLocation = "28.7041,77.1025";
+
         // OVERNIGHT SHIFT CONFIGURATION
         // true = count overnight hours on CURRENT day (the day the shift starts)
         // false = split overnight hours across CURRENT and NEXT day
@@ -72,9 +76,6 @@ namespace RecurrenceProblemSolution.Services
                 patterns.Select(p => p.ScheduleId).Distinct().ToList()
             );
 
-            // Get caregiver's home location for distance calculations
-            string caregiverHomeLocation = "28.7041,77.1025";
-
             step1Stopwatch.Stop();
             Console.WriteLine($"STEP 1 completed in {step1Stopwatch.ElapsedMilliseconds}ms - Extended range calculated, dictionaries initialized");
 
@@ -101,7 +102,7 @@ namespace RecurrenceProblemSolution.Services
                     if (occurrence < extendedRangeStart || occurrence > extendedRangeEnd)
                         continue;
 
-                    // Skip if excluded
+                    // Skip if excluded for deleted and approved
                     if (excludedDates.Contains((pattern.ScheduleId, occurrence)))
                         continue;
 
@@ -301,7 +302,7 @@ namespace RecurrenceProblemSolution.Services
                     CaregiverId = newScheduleRequest.CaregiverId,
                     CaregiverName = newScheduleRequest.CaregiverName,
                     ClientName = newScheduleRequest.ClientName,
-                    ClientLocation = newScheduleRequest.ClientLocation?? "128.7041,77.1025",
+                    ClientLocation = newScheduleRequest.ClientLocation ?? "128.7041,77.1025",
                     IsNewSchedule = true
                 };
 
@@ -339,13 +340,13 @@ namespace RecurrenceProblemSolution.Services
                 {
                     shift.ClientLocation = "128.7041,77.1025";
                 }
-           
+
                 // Find the previous shift in the sorted list
                 int currentIndex = allShifts.IndexOf(shift);
                 if (currentIndex > 0)
                 {
                     var previousShift = allShifts[currentIndex - 1];
-                    
+
                     // If previous shift is on the same day, calculate distance from its location
                     if (previousShift.Date == shift.Date)
                     {

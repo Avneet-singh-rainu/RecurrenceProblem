@@ -11,18 +11,31 @@ namespace RecurrenceProblemSolution.Services
     {
         public static void UpdateScheduleFlow(NpgsqlConnection conn)
         {
-            Console.WriteLine("\n=== Update Schedule ===");
+            Console.WriteLine("\n=== Update Schedule Pattern ===");
 
-            // First, show available schedules
-            ShowAvailableSchedules(conn);
+            // First, show available patterns (NOT schedules)
+            ShowAvailablePatterns(conn);
 
-            Console.Write("Enter schedule ID to update: ");
-            int scheduleId = int.Parse(Console.ReadLine()!);
+            Console.Write("Enter pattern ID to update: ");
+            int patternId = int.Parse(Console.ReadLine()!);
 
-            // Show current schedule details and materialized occurrences
-            ShowScheduleDetails(conn, scheduleId);
+            // Get the pattern details
+            var patternInfo = GetPatternInfo(conn, patternId);
+            if (patternInfo == null)
+            {
+                Console.WriteLine($"❌ Pattern ID {patternId} not found.");
+                return;
+            }
 
-            Console.Write("Enter the occurrence date you want to update (yyyy-MM-dd): ");
+            Console.WriteLine($"\n📋 Pattern Details:");
+            Console.WriteLine($"   Schedule ID: {patternInfo.ScheduleId}");
+            Console.WriteLine($"   Client: {patternInfo.ClientName}");
+            Console.WriteLine($"   Caregiver: {patternInfo.CaregiverName}");
+            Console.WriteLine($"   Period: {patternInfo.StartDate:yyyy-MM-dd} to {patternInfo.EndDate:yyyy-MM-dd}");
+            Console.WriteLine($"   Time: {patternInfo.StartTime:hh\\:mm} - {patternInfo.EndTime:hh\\:mm}");
+            Console.WriteLine($"   Recurrence: {patternInfo.RecurrenceRule}");
+
+            Console.Write("\nEnter the occurrence date you want to update (yyyy-MM-dd): ");
             string? occurrenceDateInput = Console.ReadLine();
 
             if (string.IsNullOrWhiteSpace(occurrenceDateInput))
@@ -40,7 +53,7 @@ namespace RecurrenceProblemSolution.Services
             Console.WriteLine("\nSelect update type:");
             Console.WriteLine("1. Update This Only (splits into 3 patterns, recurrence rule changes ignored)");
             Console.WriteLine("2. Update This and Forward (splits into 2 patterns, applies new recurrence rule)");
-            Console.WriteLine("3. Update All Occurrences (applies new recurrence rule to entire schedule)");
+            Console.WriteLine("3. Update All Occurrences (applies new recurrence rule to entire pattern)");
             Console.Write("Enter choice (1-3): ");
 
             int updateType = int.Parse(Console.ReadLine()!);
@@ -93,14 +106,6 @@ namespace RecurrenceProblemSolution.Services
             // CONFLICT DETECTION PIPELINE
             Console.WriteLine("\n🔍 Running conflict detection...");
 
-            // Get schedule info to determine date range for conflict checking
-            var scheduleInfo = GetScheduleInfoForConflictCheck(conn, scheduleId);
-            if (scheduleInfo == null)
-            {
-                Console.WriteLine("❌ Could not retrieve schedule information");
-                return;
-            }
-
             // Determine effective date range based on update type
             DateTime checkStartDate, checkEndDate;
             switch (updateType)
@@ -111,20 +116,20 @@ namespace RecurrenceProblemSolution.Services
                     break;
                 case 2: // Update This and Forward
                     checkStartDate = occurrenceDate;
-                    checkEndDate = scheduleInfo.EndDate;
+                    checkEndDate = patternInfo.EndDate;
                     break;
                 case 3: // Update All
-                    checkStartDate = scheduleInfo.StartDate;
-                    checkEndDate = scheduleInfo.EndDate;
+                    checkStartDate = patternInfo.StartDate;
+                    checkEndDate = patternInfo.EndDate;
                     break;
                 default:
-                    checkStartDate = scheduleInfo.StartDate;
-                    checkEndDate = scheduleInfo.EndDate;
+                    checkStartDate = patternInfo.StartDate;
+                    checkEndDate = patternInfo.EndDate;
                     break;
             }
 
             // Get caregiver ID (use new caregiver if specified, otherwise existing)
-            string caregiverToCheck = newCaregiverName ?? scheduleInfo.CaregiverName;
+            string caregiverToCheck = newCaregiverName ?? patternInfo.CaregiverName;
             int? checkCaregiverId = ScheduleRepository.GetCaregiverIdByName(conn, caregiverToCheck);
 
             if (!checkCaregiverId.HasValue)
@@ -134,18 +139,39 @@ namespace RecurrenceProblemSolution.Services
             }
 
             // Determine new times and recurrence rule (use new if specified, otherwise existing)
-            TimeSpan checkStartTime = newStartTime ?? scheduleInfo.StartTime;
-            TimeSpan checkEndTime = newEndTime ?? scheduleInfo.EndTime;
-            string checkRecurrenceRule = newRecurrenceRule ?? scheduleInfo.RecurrenceRule;
+            TimeSpan checkStartTime = newStartTime ?? patternInfo.StartTime;
+            TimeSpan checkEndTime = newEndTime ?? patternInfo.EndTime;
+            string checkRecurrenceRule = newRecurrenceRule ?? patternInfo.RecurrenceRule;
 
-            // Fetch patterns excluding the schedule being updated
+            // Fetch ALL patterns for this caregiver in the date range
             var patterns = ScheduleRepository.FetchPatternsWithThreshold(
                 conn,
                 checkStartDate,
                 checkEndDate,
-                excludeScheduleId: scheduleId,
+                excludeScheduleId: null,
                 filterCaregiverId: checkCaregiverId.Value
             );
+
+            Console.WriteLine($"   📦 Fetched {patterns.Count} existing patterns for caregiver");
+
+            // CRITICAL: Split the pattern being updated based on update type
+            // This simulates the final state BEFORE database changes
+            patterns = SplitPatternBeforeConflictDetection(
+                patterns,
+                updateType,
+                occurrenceDate,
+                patternId,
+                checkStartTime,
+                checkEndTime,
+                checkRecurrenceRule,
+                checkCaregiverId.Value,
+                caregiverToCheck
+            );
+
+            Console.WriteLine($"   ✂️  After virtual split: {patterns.Count} patterns (for conflict detection)");
+
+
+
 
             // Fetch caregiver data for the single caregiver
             var caregiverData = ScheduleRepository.FetchSingleCaregiverData(conn, checkCaregiverId.Value);
@@ -218,13 +244,16 @@ namespace RecurrenceProblemSolution.Services
                 switch (updateType)
                 {
                     case 1:
-                        UpdateThisOnly(conn, tran, scheduleId, occurrenceDate, newStartTime, newEndTime, newCaregiverName, newServiceType, newRecurrenceRule);
+                        UpdatePatternThisOnly(conn, tran, patternId, patternInfo, occurrenceDate, 
+                            newStartTime, newEndTime, newCaregiverName, newServiceType);
                         break;
                     case 2:
-                        UpdateThisAndForward(conn, tran, scheduleId, occurrenceDate, newStartTime, newEndTime, newCaregiverName, newServiceType, newRecurrenceRule);
+                        UpdatePatternThisAndForward(conn, tran, patternId, patternInfo, occurrenceDate, 
+                            newStartTime, newEndTime, newCaregiverName, newServiceType, newRecurrenceRule);
                         break;
                     case 3:
-                        UpdateAllOccurrences(conn, tran, scheduleId, newStartTime, newEndTime, newCaregiverName, newServiceType, newRecurrenceRule);
+                        UpdatePatternAll(conn, tran, patternId, patternInfo,
+                            newStartTime, newEndTime, newCaregiverName, newServiceType, newRecurrenceRule);
                         break;
                     default:
                         Console.WriteLine("❌ Invalid choice.");
@@ -232,7 +261,7 @@ namespace RecurrenceProblemSolution.Services
                 }
 
                 tran.Commit();
-                Console.WriteLine("✅ Schedule updated successfully!");
+                Console.WriteLine("✅ Pattern updated successfully!");
 
                 // Show summary if there were conflicts
                 if (conflicts.Any())
@@ -243,11 +272,474 @@ namespace RecurrenceProblemSolution.Services
             catch (Exception ex)
             {
                 tran.Rollback();
-                Console.WriteLine($"❌ Error updating schedule: {ex.Message}");
+                Console.WriteLine($"❌ Error updating pattern: {ex.Message}");
+                Console.WriteLine($"   Details: {ex.StackTrace}");
             }
         }
 
-        // Helper methods
+        // ============================================================================
+        // HELPER METHODS - Pattern-based Operations
+        // ============================================================================
+
+        private static void ShowAvailablePatterns(NpgsqlConnection conn)
+        {
+            Console.WriteLine("\n=== Available Patterns ===");
+            string sql = @"
+                SELECT sp.pattern_id, sp.schedule_id, c.client_name, cg.caregiver_name, 
+                       sp.start_date, sp.end_date, sp.start_time, sp.end_time, sp.recurrence_rule
+                FROM schedule_pattern sp
+                JOIN schedule s ON sp.schedule_id = s.schedule_id
+                JOIN client c ON s.client_id = c.client_id
+                JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
+                WHERE sp.is_active = true
+                ORDER BY sp.pattern_id;
+            ";
+
+            using var cmd = new NpgsqlCommand(sql, conn);
+            using var reader = cmd.ExecuteReader();
+
+            while (reader.Read())
+            {
+                Console.WriteLine($"Pattern ID: {reader.GetInt32(0)} | Schedule ID: {reader.GetInt32(1)} | " +
+                                $"Client: {reader.GetString(2)} | Caregiver: {reader.GetString(3)} | " +
+                                $"Period: {reader.GetDateTime(4):yyyy-MM-dd} to {reader.GetDateTime(5):yyyy-MM-dd} | " +
+                                $"Time: {reader.GetTimeSpan(6):hh\\:mm}-{reader.GetTimeSpan(7):hh\\:mm} | " +
+                                $"Rule: {reader.GetString(8)}");
+            }
+            Console.WriteLine();
+        }
+
+        private static PatternInfo? GetPatternInfo(NpgsqlConnection conn, int patternId)
+        {
+            string sql = @"
+                SELECT sp.pattern_id, sp.schedule_id, c.client_name, cg.caregiver_name, cg.caregiver_id,
+                       sp.start_date, sp.end_date, sp.start_time, sp.end_time, 
+                       sp.recurrence_rule, sp.service_type
+                FROM schedule_pattern sp
+                JOIN schedule s ON sp.schedule_id = s.schedule_id
+                JOIN client c ON s.client_id = c.client_id
+                JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
+                WHERE sp.pattern_id = @pattern_id AND sp.is_active = true;
+            ";
+
+            using var cmd = new NpgsqlCommand(sql, conn);
+            cmd.Parameters.AddWithValue("@pattern_id", patternId);
+            using var reader = cmd.ExecuteReader();
+
+            if (reader.Read())
+            {
+                return new PatternInfo
+                {
+                    PatternId = reader.GetInt32(0),
+                    ScheduleId = reader.GetInt32(1),
+                    ClientName = reader.GetString(2),
+                    CaregiverName = reader.GetString(3),
+                    CaregiverId = reader.GetInt32(4),
+                    StartDate = reader.GetDateTime(5),
+                    EndDate = reader.GetDateTime(6),
+                    StartTime = reader.GetTimeSpan(7),
+                    EndTime = reader.GetTimeSpan(8),
+                    RecurrenceRule = reader.GetString(9),
+                    ServiceType = reader.IsDBNull(10) ? null : reader.GetString(10)
+                };
+            }
+
+            return null;
+        }
+
+        private static List<PatternData> SplitPatternBeforeConflictDetection(
+            List<PatternData> patterns,
+            int updateType,
+            DateTime occurrenceDate,
+            int patternIdToUpdate,
+            TimeSpan newStartTime,
+            TimeSpan newEndTime,
+            string newRecurrenceRule,
+            int newCaregiverId,
+            string newCaregiverName)
+        {
+            var result = new List<PatternData>();
+
+            // Get the schedule_id from the pattern being updated
+            int? scheduleIdBeingUpdated = patterns.FirstOrDefault(p => p.PatternId == patternIdToUpdate)?.ScheduleId;
+
+            foreach (var p in patterns)
+            {
+                // For "Update This And Forward", we need to handle ALL patterns in the same schedule
+                bool isInSameSchedule = (scheduleIdBeingUpdated.HasValue && p.ScheduleId == scheduleIdBeingUpdated.Value);
+                bool isThePatternBeingUpdated = (p.PatternId == patternIdToUpdate);
+
+                // For Update Type 2 (This And Forward): Exclude ALL patterns in the schedule that are >= occurrenceDate
+                if (updateType == 2 && isInSameSchedule)
+                {
+                    // If pattern ends BEFORE occurrence date → keep it entirely
+                    if (p.EndDate < occurrenceDate)
+                    {
+                        result.Add(p);
+                        continue;
+                    }
+                    // If pattern SPANS occurrence date → keep only the "before" part
+                    else if (p.StartDate < occurrenceDate && p.EndDate >= occurrenceDate)
+                    {
+                        DateTime before = occurrenceDate.AddDays(-1);
+                        result.Add(new PatternData
+                        {
+                            PatternId = p.PatternId,
+                            ScheduleId = p.ScheduleId,
+                            StartDate = p.StartDate,
+                            EndDate = before,
+                            StartTime = p.StartTime,
+                            EndTime = p.EndTime,
+                            CaregiverId = p.CaregiverId,
+                            CaregiverName = p.CaregiverName,
+                            RecurrenceRule = p.RecurrenceRule,
+                            ServiceType = p.ServiceType
+                        });
+                        continue;
+                    }
+                    // If pattern starts ON OR AFTER occurrence date → EXCLUDE it (don't add)
+                    else if (p.StartDate >= occurrenceDate)
+                    {
+                        // Exclude this pattern - it will have new settings
+                        continue;
+                    }
+                }
+
+                // For other update types, only handle the specific pattern being updated
+                if (!isThePatternBeingUpdated)
+                {
+                    result.Add(p);
+                    continue;
+                }
+
+                // This is the pattern being updated - split it based on updateType
+                bool coversDay = p.StartDate <= occurrenceDate && p.EndDate >= occurrenceDate;
+
+                switch (updateType)
+                {
+                    case 1: // Update This Only — ONLY keep "before" and "after" parts (EXCLUDE the updated day)
+                        if (!coversDay)
+                        {
+                            result.Add(p);
+                            break;
+                        }
+
+                        DateTime before = occurrenceDate.AddDays(-1);
+                        DateTime after = occurrenceDate.AddDays(1);
+
+                        // Part 1: before (original settings) - KEEP for conflict detection
+                        if (p.StartDate < occurrenceDate)
+                        {
+                            result.Add(new PatternData
+                            {
+                                PatternId = p.PatternId,
+                                ScheduleId = p.ScheduleId,
+                                StartDate = p.StartDate,
+                                EndDate = before,
+                                StartTime = p.StartTime,
+                                EndTime = p.EndTime,
+                                CaregiverId = p.CaregiverId,
+                                CaregiverName = p.CaregiverName,
+                                RecurrenceRule = p.RecurrenceRule,
+                                ServiceType = p.ServiceType
+                            });
+                        }
+
+                        // Part 2: selected day (NEW settings) - EXCLUDE (don't add it)
+                        // This is the day being updated, so we don't check conflicts against it
+
+                        // Part 3: after (original settings) - KEEP for conflict detection
+                        if (p.EndDate > occurrenceDate)
+                        {
+                            result.Add(new PatternData
+                            {
+                                PatternId = p.PatternId,
+                                ScheduleId = p.ScheduleId,
+                                StartDate = after,
+                                EndDate = p.EndDate,
+                                StartTime = p.StartTime,
+                                EndTime = p.EndTime,
+                                CaregiverId = p.CaregiverId,
+                                CaregiverName = p.CaregiverName,
+                                RecurrenceRule = p.RecurrenceRule,
+                                ServiceType = p.ServiceType
+                            });
+                        }
+                        break;
+
+                    case 2: // Update This And Forward — Already handled above for ALL patterns in schedule
+                        // This case shouldn't be reached because we handle it earlier
+                        // But just in case, don't add anything
+                        break;
+
+                    case 3: // Update All — EXCLUDE entire pattern (don't add it)
+                        // The entire pattern is being updated with new settings,
+                        // so we don't check conflicts against it
+                        break;
+
+                    default:
+                        result.Add(p);
+                        break;
+                }
+            }
+
+            return result;
+        }
+
+        // ============================================================================
+        // DATABASE UPDATE METHODS - Pattern-based Operations
+        // ============================================================================
+
+        private static void UpdatePatternThisOnly(NpgsqlConnection conn, NpgsqlTransaction tran, 
+            int patternId, PatternInfo currentPattern, DateTime occurrenceDate,
+            TimeSpan? newStartTime, TimeSpan? newEndTime, string? newCaregiverName, string? newServiceType)
+        {
+            Console.WriteLine($"🔄 Updating pattern {patternId} - This Only mode");
+
+            DateTime dayBefore = occurrenceDate.AddDays(-1);
+            DateTime dayAfter = occurrenceDate.AddDays(1);
+
+            // Delete the original pattern completely
+            string deleteSql = "DELETE FROM schedule_pattern WHERE pattern_id = @pattern_id";
+            using (var cmd = new NpgsqlCommand(deleteSql, conn, tran))
+            {
+                cmd.Parameters.AddWithValue("@pattern_id", patternId);
+                int rowsDeleted = cmd.ExecuteNonQuery();
+                Console.WriteLine($"   ✅ Deleted original pattern {patternId} ({rowsDeleted} row(s))");
+            }
+
+            // Create 3 new patterns under the SAME schedule_id
+            int newPatternsCreated = 0;
+
+            // Pattern 1: Before (if applicable)
+            if (currentPattern.StartDate < occurrenceDate)
+            {
+                ScheduleRepository.InsertSchedulePattern(conn, tran, currentPattern.ScheduleId,
+                    currentPattern.StartDate, dayBefore,
+                    currentPattern.StartTime, currentPattern.EndTime,
+                    currentPattern.CaregiverId, currentPattern.ServiceType, currentPattern.RecurrenceRule);
+                newPatternsCreated++;
+                Console.WriteLine($"   ✅ Created BEFORE pattern: {currentPattern.StartDate:yyyy-MM-dd} to {dayBefore:yyyy-MM-dd}");
+            }
+
+            // Pattern 2: Single occurrence (with new settings)
+            int? newCaregiverId = string.IsNullOrWhiteSpace(newCaregiverName)
+                ? currentPattern.CaregiverId
+                : ScheduleRepository.GetCaregiverIdByName(conn, newCaregiverName);
+
+            if (newCaregiverId.HasValue)
+            {
+                ScheduleRepository.InsertSchedulePattern(conn, tran, currentPattern.ScheduleId,
+                    occurrenceDate, occurrenceDate,
+                    newStartTime ?? currentPattern.StartTime,
+                    newEndTime ?? currentPattern.EndTime,
+                    newCaregiverId.Value,
+                    newServiceType ?? currentPattern.ServiceType,
+                    "1 1"); // Single occurrence
+                newPatternsCreated++;
+                Console.WriteLine($"   ✅ Created SINGLE occurrence pattern: {occurrenceDate:yyyy-MM-dd}");
+            }
+
+            // Pattern 3: After (if applicable)
+            if (currentPattern.EndDate > occurrenceDate)
+            {
+                ScheduleRepository.InsertSchedulePattern(conn, tran, currentPattern.ScheduleId,
+                    dayAfter, currentPattern.EndDate,
+                    currentPattern.StartTime, currentPattern.EndTime,
+                    currentPattern.CaregiverId, currentPattern.ServiceType, currentPattern.RecurrenceRule);
+                newPatternsCreated++;
+                Console.WriteLine($"   ✅ Created AFTER pattern: {dayAfter:yyyy-MM-dd} to {currentPattern.EndDate:yyyy-MM-dd}");
+            }
+
+            Console.WriteLine($"   ✅ Total: Created {newPatternsCreated} new pattern(s) for schedule {currentPattern.ScheduleId}");
+        }
+
+        private static void UpdatePatternThisAndForward(NpgsqlConnection conn, NpgsqlTransaction tran,
+            int patternId, PatternInfo currentPattern, DateTime occurrenceDate,
+            TimeSpan? newStartTime, TimeSpan? newEndTime, string? newCaregiverName, string? newServiceType, string? newRecurrenceRule)
+        {
+            Console.WriteLine($"🔄 Updating schedule {currentPattern.ScheduleId} - This And Forward mode (from {occurrenceDate:yyyy-MM-dd})");
+
+            DateTime dayBefore = occurrenceDate.AddDays(-1);
+
+            // STEP 1: Get ALL patterns in this schedule
+            string fetchSql = @"
+                SELECT pattern_id, start_date, end_date, start_time, end_time, 
+                       caregiver_id, service_type, recurrence_rule
+                FROM schedule_pattern
+                WHERE schedule_id = @schedule_id AND is_active = true
+                ORDER BY start_date, pattern_id";
+
+            var allPatternsInSchedule = new List<(int patternId, DateTime startDate, DateTime endDate, 
+                TimeSpan startTime, TimeSpan endTime, int caregiverId, string? serviceType, string recurrenceRule)>();
+
+            using (var cmd = new NpgsqlCommand(fetchSql, conn, tran))
+            {
+                cmd.Parameters.AddWithValue("@schedule_id", currentPattern.ScheduleId);
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    allPatternsInSchedule.Add((
+                        reader.GetInt32(0),
+                        reader.GetDateTime(1),
+                        reader.GetDateTime(2),
+                        reader.GetTimeSpan(3),
+                        reader.GetTimeSpan(4),
+                        reader.GetInt32(5),
+                        reader.IsDBNull(6) ? null : reader.GetString(6),
+                        reader.GetString(7)
+                    ));
+                }
+            }
+
+            Console.WriteLine($"   📦 Found {allPatternsInSchedule.Count} pattern(s) in schedule {currentPattern.ScheduleId}");
+
+            // STEP 2: Delete ALL patterns in this schedule
+            string deleteAllSql = "DELETE FROM schedule_pattern WHERE schedule_id = @schedule_id";
+            using (var cmd = new NpgsqlCommand(deleteAllSql, conn, tran))
+            {
+                cmd.Parameters.AddWithValue("@schedule_id", currentPattern.ScheduleId);
+                int rowsDeleted = cmd.ExecuteNonQuery();
+                Console.WriteLine($"   🗑️  Deleted {rowsDeleted} pattern(s) from schedule {currentPattern.ScheduleId}");
+            }
+
+            // STEP 3: Recreate patterns - Combine all forward parts into ONE pattern
+            int newPatternsCreated = 0;
+            int? newCaregiverId = string.IsNullOrWhiteSpace(newCaregiverName)
+                ? (int?)null
+                : ScheduleRepository.GetCaregiverIdByName(conn, newCaregiverName);
+
+            // Track the combined forward pattern range
+            DateTime? forwardStartDate = null;
+            DateTime? forwardEndDate = null;
+
+            // First pass: Keep "before" patterns and determine forward range
+            foreach (var pattern in allPatternsInSchedule)
+            {
+                // If pattern ends BEFORE occurrence date → keep it as-is (OLD settings)
+                if (pattern.endDate < occurrenceDate)
+                {
+                    ScheduleRepository.InsertSchedulePattern(conn, tran, currentPattern.ScheduleId,
+                        pattern.startDate, pattern.endDate,
+                        pattern.startTime, pattern.endTime,
+                        pattern.caregiverId, pattern.serviceType, pattern.recurrenceRule);
+                    newPatternsCreated++;
+                    Console.WriteLine($"   ✅ Kept pattern (before occurrence): {pattern.startDate:yyyy-MM-dd} to {pattern.endDate:yyyy-MM-dd}");
+                }
+                // If pattern SPANS occurrence date → keep "before" part and track forward range
+                else if (pattern.startDate < occurrenceDate && pattern.endDate >= occurrenceDate)
+                {
+                    // Part 1: Before occurrence (OLD settings)
+                    ScheduleRepository.InsertSchedulePattern(conn, tran, currentPattern.ScheduleId,
+                        pattern.startDate, dayBefore,
+                        pattern.startTime, pattern.endTime,
+                        pattern.caregiverId, pattern.serviceType, pattern.recurrenceRule);
+                    newPatternsCreated++;
+                    Console.WriteLine($"   ✅ Created BEFORE part: {pattern.startDate:yyyy-MM-dd} to {dayBefore:yyyy-MM-dd} (old settings)");
+
+                    // Track forward range
+                    if (!forwardStartDate.HasValue || occurrenceDate < forwardStartDate.Value)
+                        forwardStartDate = occurrenceDate;
+                    if (!forwardEndDate.HasValue || pattern.endDate > forwardEndDate.Value)
+                        forwardEndDate = pattern.endDate;
+                }
+                // If pattern starts ON OR AFTER occurrence date → track for combined forward pattern
+                else if (pattern.startDate >= occurrenceDate)
+                {
+                    if (!forwardStartDate.HasValue || pattern.startDate < forwardStartDate.Value)
+                        forwardStartDate = pattern.startDate;
+                    if (!forwardEndDate.HasValue || pattern.endDate > forwardEndDate.Value)
+                        forwardEndDate = pattern.endDate;
+                }
+            }
+
+            // Create ONE combined forward pattern with NEW settings
+            if (forwardStartDate.HasValue && forwardEndDate.HasValue)
+            {
+                ScheduleRepository.InsertSchedulePattern(conn, tran, currentPattern.ScheduleId,
+                    forwardStartDate.Value, forwardEndDate.Value,
+                    newStartTime ?? currentPattern.StartTime,
+                    newEndTime ?? currentPattern.EndTime,
+                    newCaregiverId ?? currentPattern.CaregiverId,
+                    newServiceType ?? currentPattern.ServiceType,
+                    newRecurrenceRule ?? currentPattern.RecurrenceRule);
+                newPatternsCreated++;
+                Console.WriteLine($"   ✅ Created COMBINED FORWARD pattern: {forwardStartDate.Value:yyyy-MM-dd} to {forwardEndDate.Value:yyyy-MM-dd} (NEW settings)");
+            }
+
+            Console.WriteLine($"   ✅ Total: Created {newPatternsCreated} new pattern(s) for schedule {currentPattern.ScheduleId}");
+        }
+
+        private static void UpdatePatternAll(NpgsqlConnection conn, NpgsqlTransaction tran,
+            int patternId, PatternInfo currentPattern,
+            TimeSpan? newStartTime, TimeSpan? newEndTime, string? newCaregiverName, string? newServiceType, string? newRecurrenceRule)
+        {
+            Console.WriteLine($"🔄 Updating pattern {patternId} - Update All mode");
+
+            // Get new caregiver ID if specified
+            int? newCaregiverId = string.IsNullOrWhiteSpace(newCaregiverName)
+                ? (int?)null
+                : ScheduleRepository.GetCaregiverIdByName(conn, newCaregiverName);
+
+            // Build dynamic UPDATE SQL based on what fields are being changed
+            var updates = new List<string>();
+            var parameters = new List<(string name, object value)>();
+
+            if (newStartTime.HasValue)
+            {
+                updates.Add("start_time = @start_time");
+                parameters.Add(("@start_time", newStartTime.Value));
+            }
+
+            if (newEndTime.HasValue)
+            {
+                updates.Add("end_time = @end_time");
+                parameters.Add(("@end_time", newEndTime.Value));
+            }
+
+            if (newCaregiverId.HasValue)
+            {
+                updates.Add("caregiver_id = @caregiver_id");
+                parameters.Add(("@caregiver_id", newCaregiverId.Value));
+            }
+
+            if (!string.IsNullOrWhiteSpace(newServiceType))
+            {
+                updates.Add("service_type = @service_type");
+                parameters.Add(("@service_type", newServiceType!));
+            }
+
+            if (!string.IsNullOrWhiteSpace(newRecurrenceRule))
+            {
+                updates.Add("recurrence_rule = @recurrence_rule");
+                parameters.Add(("@recurrence_rule", newRecurrenceRule!));
+            }
+
+            if (updates.Count == 0)
+            {
+                Console.WriteLine("   ⚠️  No changes specified - nothing to update");
+                return;
+            }
+
+            string updateSql = $"UPDATE schedule_pattern SET {string.Join(", ", updates)} WHERE pattern_id = @pattern_id";
+
+            using (var cmd = new NpgsqlCommand(updateSql, conn, tran))
+            {
+                cmd.Parameters.AddWithValue("@pattern_id", patternId);
+                foreach (var (name, value) in parameters)
+                {
+                    cmd.Parameters.AddWithValue(name, value);
+                }
+
+                int rowsAffected = cmd.ExecuteNonQuery();
+                Console.WriteLine($"   ✅ Updated pattern {patternId} ({rowsAffected} row(s) affected)");
+            }
+        }
+
+        // ============================================================================
+        // OLD HELPER METHODS (Keep for backward compatibility or remove if not needed)
+        // ============================================================================
+
         private static void ShowAvailableSchedules(NpgsqlConnection conn)
         {
             Console.WriteLine("\n=== Available Schedules ===");
@@ -411,43 +903,6 @@ namespace RecurrenceProblemSolution.Services
 
             Console.WriteLine("   ✅ Created new unified pattern for entire schedule");
             Console.WriteLine("✅ Update All Occurrences completed - schedule now has single pattern");
-        }
-
-        private static ScheduleInfo? GetScheduleInfoForConflictCheck(NpgsqlConnection conn, int scheduleId)
-        {
-            string sql = @"
-                SELECT s.schedule_id, c.client_name, cg.caregiver_name, 
-                       s.start_date, s.end_date, sp.start_time, sp.end_time, 
-                       sp.recurrence_rule, sp.service_type
-                FROM schedule s
-                JOIN schedule_pattern sp ON s.schedule_id = sp.schedule_id
-                JOIN client c ON s.client_id = c.client_id
-                JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
-                WHERE s.schedule_id = @id
-                LIMIT 1;
-            ";
-
-            using var cmd = new NpgsqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@id", scheduleId);
-            using var reader = cmd.ExecuteReader();
-
-            if (reader.Read())
-            {
-                return new ScheduleInfo
-                {
-                    ScheduleId = reader.GetInt32(0),
-                    ClientName = reader.GetString(1),
-                    CaregiverName = reader.GetString(2),
-                    StartDate = reader.GetDateTime(3),
-                    EndDate = reader.GetDateTime(4),
-                    StartTime = reader.GetTimeSpan(5),
-                    EndTime = reader.GetTimeSpan(6),
-                    RecurrenceRule = reader.GetString(7),
-                    ServiceType = reader.IsDBNull(8) ? null : reader.GetString(8)
-                };
-            }
-
-            return null;
         }
     }
 }

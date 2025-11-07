@@ -2,6 +2,21 @@
 
 This file outlines the comprehensive approach for building the scheduling and recurrence pattern management system — from basic CRUD operations to advanced pattern splitting algorithms.
 
+## 📚 **Documentation Navigation**
+
+| Directory | Purpose | Key Files |
+|-----------|---------|-----------|
+| **[../docs/](../docs/)** | Complete system documentation | ARCHITECTURE.md, DEBUG_GUIDE.md, database.md |
+| **[../sql/](../sql/)** | Database scripts & migrations | database_schema.sql, sample_data_inserts.sql |
+| **[../tests/](../tests/)** | Test cases & use cases | TEST_CASES.md (33 tests), USE_CASES.md (22 use cases) |
+
+**Quick Links:**
+- 🏗️ [System Architecture](../docs/ARCHITECTURE.md) - Design patterns and structure
+- 🧪 [Test Cases](../tests/TEST_CASES.md) - 33 comprehensive tests
+- 📋 [Use Cases](../tests/USE_CASES.md) - 22 functional scenarios
+- 🗄️ [Database Schema](../sql/README.md) - SQL scripts and setup
+- 🐛 [Debugging Guide](../docs/DEBUG_GUIDE.md) - Troubleshooting tips
+
 ---
 
 ## ⚙️ 1️⃣ Setup
