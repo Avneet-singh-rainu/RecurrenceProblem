@@ -33,8 +33,6 @@ public static class ConflictDetector
         DateTime? earliestExpiry = null;
         string? expiryType = null;
         bool isOvernightShift = shift.EndTime < shift.StartTime;
-        // Check for both current day and next day if overnight shift and counting overnight on next day
-        // At max two dates to check
         var datesToCheck = new List<DateTime> { shift.Date };
         if (isOvernightShift && !COUNT_OVERNIGHT_ON_CURRENT_DAY)
         {
@@ -104,8 +102,6 @@ public static class ConflictDetector
     // CHECK 3: Unavailability conflict
     public static List<ConflictResult> CheckUnavailabilityConflict(MaterializedShift shift, CaregiverData caregiverData)
     {
-        // can be optimized if we use dictionary with unavailability periods by keeping date ranges as keys
-        // the above check will be O(1) instead of O(N) where N is number of unavailability periods
         var conflicts = new List<ConflictResult>();
         foreach (var unavailability in caregiverData.UnavailablePeriods)
         {
