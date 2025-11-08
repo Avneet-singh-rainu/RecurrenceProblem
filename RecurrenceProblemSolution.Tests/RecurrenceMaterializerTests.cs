@@ -19,7 +19,7 @@ public class RecurrenceMaterializerTests
         var recurrenceRule = "2 1 0"; // Daily, every 1 day
 
         // Act
-        var result = ConflictDetectionService.RecurrenceMaterializer
+        var result = RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
 
         // Assert
@@ -43,7 +43,7 @@ public class RecurrenceMaterializerTests
         var recurrenceRule = "3 1 135"; // Weekly, every 1 week, Mon/Wed/Fri
 
         // Act
-        var result = ConflictDetectionService.RecurrenceMaterializer
+        var result = RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
 
         // Assert
@@ -65,7 +65,7 @@ public class RecurrenceMaterializerTests
         var recurrenceRule = "1 1 0"; // Single occurrence
 
         // Act
-        var result = ConflictDetectionService.RecurrenceMaterializer
+        var result =RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
 
         // Assert
@@ -84,7 +84,7 @@ public class RecurrenceMaterializerTests
         var endDate = new DateTime(2025, 12, 7);
 
         // Act
-        var result = ConflictDetectionService.RecurrenceMaterializer
+        var result =RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
 
         // Assert
@@ -100,7 +100,7 @@ public class RecurrenceMaterializerTests
         var recurrenceRule = "3 1 1"; // Weekly, every 1 week, Monday only
 
         // Act
-        var result = ConflictDetectionService.RecurrenceMaterializer
+        var result =RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
 
         // Assert
@@ -117,7 +117,7 @@ public class RecurrenceMaterializerTests
         var recurrenceRule = "3 1 24"; // Weekly, Tue/Thu
 
         // Act
-        var result = ConflictDetectionService.RecurrenceMaterializer
+        var result =RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
 
         // Assert
@@ -138,7 +138,7 @@ public class RecurrenceMaterializerTests
         var recurrenceRule = "";
 
         // Act
-        var result = ConflictDetectionService.RecurrenceMaterializer
+        var result =RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
 
         // Assert
@@ -154,7 +154,7 @@ public class RecurrenceMaterializerTests
         var recurrenceRule = "2 1 0";
 
         // Act
-        var result = ConflictDetectionService.RecurrenceMaterializer
+        var result =RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
 
         // Assert
@@ -171,9 +171,9 @@ public class RecurrenceMaterializerTests
         var unquotedRule = "2 1 0";
 
         // Act
-        var resultQuoted = ConflictDetectionService.RecurrenceMaterializer
+        var resultQuoted =RecurrenceMaterializer
             .Materialize(startDate, endDate, quotedRule).ToList();
-        var resultUnquoted = ConflictDetectionService.RecurrenceMaterializer
+        var resultUnquoted =RecurrenceMaterializer
             .Materialize(startDate, endDate, unquotedRule).ToList();
 
         // Assert
@@ -190,7 +190,7 @@ public class RecurrenceMaterializerTests
         var endDate = new DateTime(2025, 12, 7);
 
         // Act
-        var result = ConflictDetectionService.RecurrenceMaterializer
+        var result =RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
 
         // Assert
@@ -207,7 +207,7 @@ public class RecurrenceMaterializerTests
 
         // Act
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        var result = ConflictDetectionService.RecurrenceMaterializer
+        var result =RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
         sw.Stop();
 

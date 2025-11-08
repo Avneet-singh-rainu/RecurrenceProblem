@@ -19,7 +19,7 @@ public class BasicFunctionalityTests
         var recurrenceRule = "2 1 0"; // Daily
 
         // Act
-        var dates = ConflictDetectionService.RecurrenceMaterializer
+        var dates = RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
 
         // Assert
@@ -37,7 +37,7 @@ public class BasicFunctionalityTests
         var recurrenceRule = "3 1 135"; // Weekly Mon/Wed/Fri
 
         // Act
-        var dates = ConflictDetectionService.RecurrenceMaterializer
+        var dates = RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
 
         // Assert
@@ -132,9 +132,9 @@ public class BasicFunctionalityTests
         var unquotedRule = "2 1 0";
 
         // Act
-        var quotedDates = ConflictDetectionService.RecurrenceMaterializer
+        var quotedDates = RecurrenceMaterializer
             .Materialize(startDate, endDate, quotedRule).ToList();
-        var unquotedDates = ConflictDetectionService.RecurrenceMaterializer
+        var unquotedDates = RecurrenceMaterializer
             .Materialize(startDate, endDate, unquotedRule).ToList();
 
         // Assert
@@ -150,7 +150,7 @@ public class BasicFunctionalityTests
         var recurrenceRule = "1 1 0";
 
         // Act
-        var dates = ConflictDetectionService.RecurrenceMaterializer
+        var dates = RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
 
         // Assert
@@ -168,7 +168,7 @@ public class BasicFunctionalityTests
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
 
         // Act
-        var dates = ConflictDetectionService.RecurrenceMaterializer
+        var dates = RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
         stopwatch.Stop();
 

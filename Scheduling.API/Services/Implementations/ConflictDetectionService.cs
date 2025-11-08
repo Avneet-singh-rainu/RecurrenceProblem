@@ -1,11 +1,12 @@
+using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.EntityFrameworkCore;
 using Scheduling.API.Data;
 using Scheduling.API.Data.Entities;
 using Scheduling.API.DTOs.Requests;
 using Scheduling.API.DTOs.Responses;
 using Scheduling.API.Models;
-using Scheduling.API.Services.Interfaces;
 using Scheduling.API.Services.Helpers;
+using Scheduling.API.Services.Interfaces;
 using Scheduling.API.Utilities;
 using System.Diagnostics;
 
@@ -18,7 +19,7 @@ namespace Scheduling.API.Services.Implementations
     public class ConflictDetectionService : IConflictDetectionService
     {
         private readonly ApplicationDbContext _context;
-        
+
         private const int WEEKLY_THRESHOLD_DAYS = 7;
         private static readonly DayOfWeek WEEK_START_DAY = DayOfWeek.Friday;
 
@@ -36,12 +37,12 @@ namespace Scheduling.API.Services.Implementations
         {
             // Convert DTO to internal models
             var patternDataList = new List<PatternData>();
-            
+
             foreach (var p in request.Patterns)
             {
                 var caregiver = await _context.Caregivers.FindAsync(p.CaregiverId);
                 var caregiverName = caregiver != null ? $"{caregiver.FirstName} {caregiver.LastName}" : "Unknown";
-                
+
                 patternDataList.Add(new PatternData
                 {
                     PatternId = p.PatternId ?? 0,
@@ -96,7 +97,7 @@ namespace Scheduling.API.Services.Implementations
 
             // Materialize and detect conflicts (5-step process) - use first caregiver data for now
             var firstCaregiverData = caregiverDataMap.Values.FirstOrDefault() ?? new CaregiverData();
-            
+
             var (shifts, conflicts) = await MaterializeAndDetectConflictsInternal(
                 existingPatterns,
                 extendedStart,
@@ -161,9 +162,9 @@ namespace Scheduling.API.Services.Implementations
         }
 
         private async Task<List<PatternData>> LoadExistingPatterns(
-            List<int> caregiverIds, 
-            DateTime rangeStart, 
-            DateTime rangeEnd, 
+            List<int> caregiverIds,
+            DateTime rangeStart,
+            DateTime rangeEnd,
             int? excludeScheduleId)
         {
             var patterns = await _context.SchedulePatterns
@@ -230,7 +231,7 @@ namespace Scheduling.API.Services.Implementations
             foreach (var newPattern in newScheduleRequest.Patterns)
             {
                 var dates = RecurrenceMaterializer.Materialize(newPattern.StartDate, newPattern.EndDate, newPattern.RecurrenceRule);
-                
+
                 foreach (var date in dates)
                 {
                     if (date < rangeStart || date > rangeEnd) continue;
@@ -255,7 +256,7 @@ namespace Scheduling.API.Services.Implementations
                     };
 
                     // Accumulate hours
-                    AccumulateDailyHours(date, shift.DurationHours, shift.EndTime < shift.StartTime, 
+                    AccumulateDailyHours(date, shift.DurationHours, shift.EndTime < shift.StartTime,
                         date.Add(shift.StartTime), date.Add(shift.EndTime), dailyHoursDict);
                     allShifts.Add(shift);
                 }
@@ -271,36 +272,79 @@ namespace Scheduling.API.Services.Implementations
             foreach (var shift in allShifts)
             {
                 shift.CumulativeDailyHours = dailyHoursDict.GetValueOrDefault(shift.Date, 0);
-                
+
                 var weekStart = GetWeekStartDate(shift.Date, WEEK_START_DAY);
                 shift.WeekStartDate = weekStart;
                 var weekKey = $"{shift.CaregiverId}_{weekStart:yyyy-MM-dd}";
                 shift.CumulativeWeeklyHours = weeklyHoursDict.GetValueOrDefault(weekKey, 0);
             }
 
+            //============ Buggy Code does not detect conflicts properly for first day the the previousOvernightShift is always null ============            
+            // STEP 5: Detect conflicts in single pass
+            //var overnightShiftsFromPreviousDay = new List<MaterializedShift>();
+            //DateTime? lastProcessedDate = null;
+
+            //for (int i = 0; i < allShifts.Count; i++)
+            //{
+            //    var shift = allShifts[i];
+
+            //    // Only check new shifts
+            //    if (!shift.IsNewSchedule) continue;
+
+            //    // Clear overnight list when date changes
+            //    if (lastProcessedDate != shift.Date)
+            //    {
+            //        overnightShiftsFromPreviousDay.Clear();
+            //        if (lastProcessedDate.HasValue)
+            //        {
+            //            var previousDayShifts = allShifts.Where(s => s.Date == lastProcessedDate.Value && s.EndTime < s.StartTime).ToList();
+            //            overnightShiftsFromPreviousDay.AddRange(previousDayShifts);
+            //        }
+            //    }
+
+            //    lastProcessedDate = shift.Date;
+
+            //    // Calculate distance from previous shift
+            //    double distance = 0;
+            //    if (i > 0 && allShifts[i - 1].CaregiverId == shift.CaregiverId && allShifts[i - 1].Date == shift.Date)
+            //    {
+            //        distance = CalculateDistanceFromPrevious(allShifts, i, shift, "");
+            //    }
+
+            //    // Get caregiver home location (simplified - could be from caregiver entity)
+            //    string caregiverHomeLocation = "";
+
+            //    // Run all conflict checks
+            //    conflicts.AddRange(ConflictDetector.CheckDistanceConflict(shift, caregiverData, caregiverHomeLocation, distance));
+            //    conflicts.AddRange(ConflictDetector.CheckComplianceConflict(shift, caregiverData));
+            //    conflicts.AddRange(ConflictDetector.CheckClientPreferencesConflict(shift, caregiverData));
+            //    conflicts.AddRange(ConflictDetector.CheckUnavailabilityConflict(shift, caregiverData));
+            //    conflicts.AddRange(ConflictDetector.CheckTimeOverlapConflict(shift, patternsByDateLookup, scheduleClientMap, overnightShiftsFromPreviousDay));
+            //    conflicts.AddRange(ConflictDetector.CheckDailyHourLimitConflict(shift, caregiverData));
+            //    conflicts.AddRange(ConflictDetector.CheckWeeklyHourLimitConflict(shift, caregiverData));
+            //}
+
             // STEP 5: Detect conflicts in single pass
             var overnightShiftsFromPreviousDay = new List<MaterializedShift>();
             DateTime? lastProcessedDate = null;
-
             for (int i = 0; i < allShifts.Count; i++)
             {
                 var shift = allShifts[i];
-                
+
                 // Only check new shifts
                 if (!shift.IsNewSchedule) continue;
 
-                // Clear overnight list when date changes
+                // Recompute overnight if date changed (or first time)
                 if (lastProcessedDate != shift.Date)
                 {
-                    overnightShiftsFromPreviousDay.Clear();
-                    if (lastProcessedDate.HasValue)
-                    {
-                        var previousDayShifts = allShifts.Where(s => s.Date == lastProcessedDate.Value && s.EndTime < s.StartTime).ToList();
-                        overnightShiftsFromPreviousDay.AddRange(previousDayShifts);
-                    }
+                    var previousDay = shift.Date.AddDays(-1);  // Always use current shift's true previous day
+                    overnightShiftsFromPreviousDay = allShifts
+                        .Where(s => !s.IsNewSchedule &&  // Existing only
+                                   s.Date.Date == previousDay.Date &&  // Starts on previous day
+                                   s.EndTime < s.StartTime)  // Overnight flag
+                        .ToList();
+                    lastProcessedDate = shift.Date;
                 }
-
-                lastProcessedDate = shift.Date;
 
                 // Calculate distance from previous shift
                 double distance = 0;
@@ -310,7 +354,7 @@ namespace Scheduling.API.Services.Implementations
                 }
 
                 // Get caregiver home location (simplified - could be from caregiver entity)
-                string caregiverHomeLocation = "";
+                string caregiverHomeLocation = "28.7041,77.1025";  // Or fetch per caregiver
 
                 // Run all conflict checks
                 conflicts.AddRange(ConflictDetector.CheckDistanceConflict(shift, caregiverData, caregiverHomeLocation, distance));
@@ -321,7 +365,6 @@ namespace Scheduling.API.Services.Implementations
                 conflicts.AddRange(ConflictDetector.CheckDailyHourLimitConflict(shift, caregiverData));
                 conflicts.AddRange(ConflictDetector.CheckWeeklyHourLimitConflict(shift, caregiverData));
             }
-
             return (allShifts, conflicts);
         }
 
@@ -355,17 +398,17 @@ namespace Scheduling.API.Services.Implementations
                 //            ExistingClientName = conflict.ClientName
                 //        });
                 //        break;
-                    
+
                 //    case ConflictType.ExceedsDailyHourLimit:
                 //    case ConflictType.ExceedsWeeklyHourLimit:
                 //        response.OverTimeConflict.Add(detail);
                 //        break;
-                    
+
                 //    case ConflictType.ClientAuthorizationExpired:
                 //    case ConflictType.ClientAuthorizationHoursExceeded:
                 //        response.AuthorizationConflict.Add(detail);
                 //        break;
-                    
+
                 //    default:
                 //        response.OtherConflict.Add(detail);
                 //        break;

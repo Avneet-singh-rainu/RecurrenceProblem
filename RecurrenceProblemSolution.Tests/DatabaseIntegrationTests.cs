@@ -97,8 +97,7 @@ public class DatabaseIntegrationTests
         {
             // Act
             var stopwatch = Stopwatch.StartNew();
-            var dates = ConflictDetectionService.RecurrenceMaterializer
-                .Materialize(startDate, endDate, rule).ToList();
+            var dates = RecurrenceMaterializer.Materialize(startDate, endDate, rule).ToList();
             stopwatch.Stop();
 
             // Assert
@@ -145,8 +144,7 @@ public class DatabaseIntegrationTests
 
         foreach (var schedule in testSchedules)
         {
-            var dates = ConflictDetectionService.RecurrenceMaterializer
-                .Materialize(schedule.StartDate, schedule.EndDate, schedule.RecurrenceRule)
+            var dates = RecurrenceMaterializer.Materialize(schedule.StartDate, schedule.EndDate, schedule.RecurrenceRule)
                 .ToList();
             totalOccurrences += dates.Count;
         }
@@ -273,8 +271,7 @@ public class DatabaseIntegrationTests
         var allDates = new List<List<DateTime>>();
         foreach (var pattern in patterns)
         {
-            var dates = ConflictDetectionService.RecurrenceMaterializer
-                .Materialize(startDate, endDate, pattern).ToList();
+            var dates = RecurrenceMaterializer.Materialize(startDate, endDate, pattern).ToList();
             allDates.Add(dates);
         }
 
@@ -325,8 +322,7 @@ public class DatabaseIntegrationTests
         {
             // Act
             var stopwatch = Stopwatch.StartNew();
-            var dates = ConflictDetectionService.RecurrenceMaterializer
-                .Materialize(startDate, endDate, rule).ToList();
+            var dates = RecurrenceMaterializer.Materialize(startDate, endDate, rule).ToList();
             stopwatch.Stop();
 
             // Assert
@@ -349,8 +345,7 @@ public class DatabaseIntegrationTests
         var stopwatch = Stopwatch.StartNew();
         for (int i = 0; i < 1000; i++)
         {
-            var dates = ConflictDetectionService.RecurrenceMaterializer
-                .Materialize(startDate, endDate, rule).ToList();
+            var dates = RecurrenceMaterializer.Materialize(startDate, endDate, rule).ToList();
         }
         stopwatch.Stop();
 

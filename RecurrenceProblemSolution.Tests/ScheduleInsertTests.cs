@@ -68,32 +68,32 @@ public class ScheduleInsertTests : IDisposable
         }
     }
 
-    private string CreateTestClient(string clientName)
+    private int CreateTestClient(string clientName)
     {
         string sql = @"
             INSERT INTO client (client_name)
             VALUES (@name)
-            RETURNING client_name;
+            RETURNING client_id;
         ";
 
         using var cmd = new NpgsqlCommand(sql, _conn);
         cmd.Parameters.AddWithValue("@name", clientName);
 
-        return (string)cmd.ExecuteScalar()!;
+        return Convert.ToInt32(cmd.ExecuteScalar()!);
     }
 
-    private string CreateTestCaregiver(string caregiverName)
+    private int CreateTestCaregiver(string caregiverName)
     {
         string sql = @"
             INSERT INTO caregiver (caregiver_name, is_active)
             VALUES (@name, true)
-            RETURNING caregiver_name;
+            RETURNING caregiver_id;
         ";
 
         using var cmd = new NpgsqlCommand(sql, _conn);
         cmd.Parameters.AddWithValue("@name", caregiverName);
 
-        return (string)cmd.ExecuteScalar()!;
+        return Convert.ToInt32(cmd.ExecuteScalar()!);
     }
 
     [Fact]

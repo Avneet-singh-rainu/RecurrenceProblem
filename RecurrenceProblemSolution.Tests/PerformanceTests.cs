@@ -23,7 +23,7 @@ public class PerformanceTests
         var memoryBefore = GC.GetTotalMemory(forceFullCollection: true);
 
         // Act
-        var dates = ConflictDetectionService.RecurrenceMaterializer
+        var dates = RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
         
         stopwatch.Stop();
@@ -55,7 +55,7 @@ public class PerformanceTests
         var memoryBefore = GC.GetTotalMemory(forceFullCollection: true);
 
         // Act
-        var dates = ConflictDetectionService.RecurrenceMaterializer
+        var dates = RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
         
         stopwatch.Stop();
@@ -87,7 +87,7 @@ public class PerformanceTests
         var memoryBefore = GC.GetTotalMemory(forceFullCollection: true);
 
         // Act
-        var dates = ConflictDetectionService.RecurrenceMaterializer
+        var dates = RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
         
         stopwatch.Stop();
@@ -135,7 +135,7 @@ public class PerformanceTests
         // Act - Materialize all 10 patterns
         foreach (var pattern in patterns)
         {
-            var dates = ConflictDetectionService.RecurrenceMaterializer
+            var dates = RecurrenceMaterializer
                 .Materialize(startDate, endDate, pattern).ToList();
             allDates.Add(dates);
         }
@@ -186,7 +186,7 @@ public class PerformanceTests
         // Act - Materialize all 10 patterns for 5 years
         foreach (var pattern in patterns)
         {
-            var dates = ConflictDetectionService.RecurrenceMaterializer
+            var dates = RecurrenceMaterializer
                 .Materialize(startDate, endDate, pattern).ToList();
             allDates.Add(dates);
         }
@@ -293,7 +293,7 @@ public class PerformanceTests
         var memoryBefore = GC.GetTotalMemory(forceFullCollection: true);
 
         // Act - Store 5 years of daily dates
-        var dates = ConflictDetectionService.RecurrenceMaterializer
+        var dates = RecurrenceMaterializer
             .Materialize(startDate, endDate, "2 1 0").ToList();
         
         var memoryAfter = GC.GetTotalMemory(forceFullCollection: false);
@@ -334,7 +334,7 @@ public class PerformanceTests
         foreach (var testCase in testCases)
         {
             var sw = Stopwatch.StartNew();
-            var dates = ConflictDetectionService.RecurrenceMaterializer
+            var dates = RecurrenceMaterializer
                 .Materialize(startDate, endDate, testCase.Value).ToList();
             sw.Stop();
 
@@ -389,7 +389,7 @@ public class PerformanceTests
 
         // Act
         var stopwatch = Stopwatch.StartNew();
-        var dates = ConflictDetectionService.RecurrenceMaterializer
+        var dates = RecurrenceMaterializer
             .Materialize(startDate, endDate, recurrenceRule).ToList();
         stopwatch.Stop();
 
