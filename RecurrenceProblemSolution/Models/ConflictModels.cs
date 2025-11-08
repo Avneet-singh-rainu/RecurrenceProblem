@@ -16,6 +16,7 @@ namespace RecurrenceProblemSolution.Models
         public string RecurrenceRule { get; set; } = string.Empty;
         public string? ServiceType { get; set; }
         public string ClientLocation { get; set; } = string.Empty; // "latitude,longitude" format
+
     }
 
     public class CaregiverData

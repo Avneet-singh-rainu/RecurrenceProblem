@@ -480,7 +480,7 @@ namespace RecurrenceProblemSolution.Repository
         // ========================================
 
         // Insert schedule and return the ID
-        public static int InsertSchedule(NpgsqlConnection conn, NpgsqlTransaction tran, int clientId, 
+        public static int InsertSchedule(NpgsqlConnection conn, NpgsqlTransaction tran, int clientId,
             DateTime startDate, DateTime endDate, string recurrenceRule)
         {
             string sql = @"
@@ -514,6 +514,7 @@ namespace RecurrenceProblemSolution.Repository
             cmd.Parameters.AddWithValue("@start_date", startDate);
             cmd.Parameters.AddWithValue("@end_date", endDate);
             cmd.ExecuteNonQuery();
+
         }
 
         // Mark schedule as inactive
@@ -531,59 +532,6 @@ namespace RecurrenceProblemSolution.Repository
             cmd.ExecuteNonQuery();
             
             Console.WriteLine($"   Deactivated schedule {scheduleId}. Reason: {reason}");
-        }
-
-        // Recover inactive schedule
-        public static void RecoverSchedule(NpgsqlConnection conn, int scheduleId)
-        {
-            string sql = @"
-                UPDATE schedule 
-                SET is_active = true, modified_on = NOW()
-                WHERE schedule_id = @schedule_id;
-            ";
-
-            using var cmd = new NpgsqlCommand(sql, conn);
-            cmd.Parameters.AddWithValue("@schedule_id", scheduleId);
-            cmd.ExecuteNonQuery();
-        }
-
-        // Get inactive schedules
-        public static List<ScheduleInfo> GetInactiveSchedules(NpgsqlConnection conn)
-        {
-            var schedules = new List<ScheduleInfo>();
-
-            string sql = @"
-                SELECT s.schedule_id, cg.caregiver_name, c.client_name, 
-                       s.start_date, s.end_date, sp.start_time, sp.end_time,
-                       sp.recurrence_rule, sp.service_type
-                FROM schedule s
-                JOIN client c ON s.client_id = c.client_id
-                LEFT JOIN schedule_pattern sp ON s.schedule_id = sp.schedule_id
-                LEFT JOIN caregiver cg ON sp.caregiver_id = cg.caregiver_id
-                WHERE s.is_active = false
-                ORDER BY s.schedule_id;
-            ";
-
-            using var cmd = new NpgsqlCommand(sql, conn);
-            using var reader = cmd.ExecuteReader();
-
-            while (reader.Read())
-            {
-                schedules.Add(new ScheduleInfo
-                {
-                    ScheduleId = reader.GetInt32(0),
-                    CaregiverName = reader.IsDBNull(1) ? "" : reader.GetString(1),
-                    ClientName = reader.GetString(2),
-                    StartDate = reader.GetDateTime(3),
-                    EndDate = reader.GetDateTime(4),
-                    StartTime = reader.IsDBNull(5) ? TimeSpan.Zero : reader.GetTimeSpan(5),
-                    EndTime = reader.IsDBNull(6) ? TimeSpan.Zero : reader.GetTimeSpan(6),
-                    RecurrenceRule = reader.IsDBNull(7) ? "" : reader.GetString(7),
-                    ServiceType = reader.IsDBNull(8) ? null : reader.GetString(8)
-                });
-            }
-
-            return schedules;
         }
 
         // ========================================
@@ -623,149 +571,6 @@ namespace RecurrenceProblemSolution.Repository
             using var cmd = new NpgsqlCommand(sql, conn, tran);
             cmd.Parameters.AddWithValue("@id", scheduleId);
             cmd.ExecuteNonQuery();
-        }
-
-        // ========================================
-        // SCHEDULE EXCEPTIONS (DELETED OCCURRENCES)
-        // ========================================
-        // Note: schedule_exception table needs to be created in database
-        // Table structure should be:
-        // CREATE TABLE IF NOT EXISTS schedule_exception (
-        //     exception_id SERIAL PRIMARY KEY,
-        //     schedule_id INTEGER NOT NULL REFERENCES schedule(schedule_id) ON DELETE CASCADE,
-        //     exception_date DATE NOT NULL,
-        //     reason TEXT,
-        //     created_on TIMESTAMP DEFAULT NOW(),
-        //     UNIQUE(schedule_id, exception_date)
-        // );
-
-        // Fetch excluded dates (exceptions only - returns empty for now until table is created)
-        // Time Complexity: O(E) where E is the number of exceptions in the date range
-        //   - Database query with WHERE conditions: O(E) with proper indexes
-        // Space Complexity: O(E) - Stores all excluded dates as dictionary keys
-        public static Dictionary<(int scheduleId, DateTime date), bool> FetchExcludedDates(
-            NpgsqlConnection conn,
-            List<int> scheduleIds,
-            DateTime rangeStart,
-            DateTime rangeEnd)
-        {
-            var excludedDates = new Dictionary<(int, DateTime), bool>();
-
-            if (!scheduleIds.Any()) return excludedDates;
-
-            // TODO: Uncomment when schedule_exception table is created
-            /*
-            string exceptionsSql = @"
-                SELECT schedule_id, exception_date
-                FROM schedule_exception
-                WHERE schedule_id = ANY(@schedule_ids)
-                  AND exception_date >= @range_start
-                  AND exception_date <= @range_end;
-            ";
-
-            try
-            {
-                using var cmd = new NpgsqlCommand(exceptionsSql, conn);
-                cmd.Parameters.AddWithValue("@schedule_ids", scheduleIds.ToArray());
-                cmd.Parameters.AddWithValue("@range_start", rangeStart);
-                cmd.Parameters.AddWithValue("@range_end", rangeEnd);
-
-                using var reader = cmd.ExecuteReader();
-                while (reader.Read())
-                {
-                    var scheduleId = reader.GetInt32(0);
-                    var exceptionDate = reader.GetDateTime(1);
-                    excludedDates[(scheduleId, exceptionDate)] = true;
-                }
-            }
-            catch (Npgsql.PostgresException)
-            {
-                // Table doesn't exist yet, return empty dictionary
-            }
-            */
-
-            return excludedDates;
-        }
-
-        // Insert schedule exception (deleted occurrence)
-        public static void InsertScheduleException(NpgsqlConnection conn, NpgsqlTransaction tran, 
-            int scheduleId, DateTime exceptionDate, string reason)
-        {
-            // TODO: Uncomment when schedule_exception table is created
-            /*
-            string sql = @"
-                INSERT INTO schedule_exception (schedule_id, exception_date, reason, created_on)
-                VALUES (@schedule_id, @exception_date, @reason, NOW())
-                ON CONFLICT (schedule_id, exception_date) 
-                DO UPDATE SET reason = @reason, created_on = NOW();
-            ";
-
-            using var cmd = new NpgsqlCommand(sql, conn, tran);
-            cmd.Parameters.AddWithValue("@schedule_id", scheduleId);
-            cmd.Parameters.AddWithValue("@exception_date", exceptionDate);
-            cmd.Parameters.AddWithValue("@reason", reason);
-            cmd.ExecuteNonQuery();
-            */
-            Console.WriteLine($"   WARNING: Schedule exception functionality disabled - table not created yet");
-        }
-
-        // Get deleted occurrences
-        public static List<(int scheduleId, DateTime exceptionDate, string reason)> GetDeletedOccurrences(NpgsqlConnection conn)
-        {
-            var deletedOccurrences = new List<(int, DateTime, string)>();
-
-            // TODO: Uncomment when schedule_exception table is created
-            /*
-            string sql = @"
-                SELECT se.schedule_id, se.exception_date, se.reason
-                FROM schedule_exception se
-                JOIN schedule s ON se.schedule_id = s.schedule_id
-                ORDER BY se.schedule_id, se.exception_date;
-            ";
-
-            try
-            {
-                using var cmd = new NpgsqlCommand(sql, conn);
-                using var reader = cmd.ExecuteReader();
-
-                while (reader.Read())
-                {
-                    deletedOccurrences.Add((
-                        reader.GetInt32(0),
-                        reader.GetDateTime(1),
-                        reader.IsDBNull(2) ? "" : reader.GetString(2)
-                    ));
-                }
-            }
-            catch (Npgsql.PostgresException)
-            {
-                // Table doesn't exist yet
-            }
-            */
-
-            return deletedOccurrences;
-        }
-
-        // Recover deleted occurrences
-        public static void RecoverDeletedOccurrences(NpgsqlConnection conn, int scheduleId, List<DateTime> dates)
-        {
-            // TODO: Uncomment when schedule_exception table is created
-            /*
-            string sql = @"
-                DELETE FROM schedule_exception
-                WHERE schedule_id = @schedule_id AND exception_date = @exception_date;
-            ";
-
-            using var cmd = new NpgsqlCommand(sql, conn);
-            foreach (var date in dates)
-            {
-                cmd.Parameters.Clear();
-                cmd.Parameters.AddWithValue("@schedule_id", scheduleId);
-                cmd.Parameters.AddWithValue("@exception_date", date);
-                cmd.ExecuteNonQuery();
-            }
-            */
-            Console.WriteLine($"   WARNING: Schedule exception recovery disabled - table not created yet");
         }
     }
 }
