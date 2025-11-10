@@ -1,4 +1,4 @@
-using Microsoft.EntityFrameworkCore;
+﻿using Microsoft.EntityFrameworkCore;
 using Scheduling.API.Data;
 using Scheduling.API.Data.Entities;
 using Scheduling.API.DTOs.Requests;
@@ -56,8 +56,8 @@ public class ScheduleService : IScheduleService
     }
 
     public async Task<MaterializedScheduleResponse?> GetMaterializedScheduleAsync(
-        int scheduleId, 
-        DateTime startDate, 
+        int scheduleId,
+        DateTime startDate,
         DateTime endDate)
     {
         var schedule = await _context.Schedules
@@ -73,8 +73,8 @@ public class ScheduleService : IScheduleService
         foreach (var pattern in schedule.Patterns)
         {
             var patternStart = startDate > schedule.StartDate ? startDate : schedule.StartDate;
-            var patternEnd = schedule.EndDate.HasValue && schedule.EndDate.Value < endDate 
-                ? schedule.EndDate.Value 
+            var patternEnd = schedule.EndDate.HasValue && schedule.EndDate.Value < endDate
+                ? schedule.EndDate.Value
                 : endDate;
 
             var dates = RecurrenceMaterializer.Materialize(patternStart, patternEnd, pattern.RecurrenceRule);
@@ -172,7 +172,7 @@ public class ScheduleService : IScheduleService
 
         // Reload with navigation properties
         var createdSchedule = await GetScheduleByIdAsync(schedule.ScheduleId);
-        
+
         return new ScheduleCreationResponse
         {
             Success = true,
@@ -242,6 +242,7 @@ public class ScheduleService : IScheduleService
         return await GetScheduleByIdAsync(scheduleId);
     }
 
+
     public async Task<ScheduleResponse?> UpdateSchedulePatternAsync(int patternId, UpdateSchedulePatternRequest request)
     {
         var pattern = await _context.SchedulePatterns
@@ -250,79 +251,140 @@ public class ScheduleService : IScheduleService
 
         if (pattern == null) return null;
 
+        var scheduleId = pattern.ScheduleId;
+        var originalStartDate = pattern.StartDate;
+        var originalEndDate = pattern.EndDate;
+
         switch (request.Scope)
         {
             case UpdateScope.AllOccurrences:
-                if (request.CaregiverId.HasValue) pattern.CaregiverId = request.CaregiverId.Value;
-                if (request.StartDate.HasValue) pattern.StartDate = request.StartDate.Value;
-                if (request.EndDate.HasValue) pattern.EndDate = request.EndDate.Value;
-                if (request.StartTime.HasValue) pattern.StartTime = request.StartTime.Value;
-                if (request.EndTime.HasValue) pattern.EndTime = request.EndTime.Value;
-                if (request.ServiceType != null) pattern.ServiceType = request.ServiceType;
-                if (request.RecurrenceRule != null) pattern.RecurrenceRule = request.RecurrenceRule;
-                if (request.HourlyRate.HasValue) pattern.HourlyRate = request.HourlyRate.Value;
-                if (request.IsActive.HasValue) pattern.IsActive = request.IsActive.Value;
-                if (request.Notes != null) pattern.Notes = request.Notes;
+                // Get ALL patterns for this schedule
+                var allPatternsInSchedule = await _context.SchedulePatterns
+                    .Where(p => p.ScheduleId == scheduleId)
+                    .ToListAsync();
+
+                // Delete ALL existing patterns for this schedule
+                _context.SchedulePatterns.RemoveRange(allPatternsInSchedule);
+
+                // Create ONE new unified pattern with updated values
+                var unifiedPattern = new SchedulePattern
+                {
+                    ScheduleId = scheduleId,
+                    CaregiverId = request.CaregiverId ?? pattern.CaregiverId,
+                    StartDate = originalStartDate,
+                    EndDate = originalEndDate,
+                    StartTime = request.StartTime ?? pattern.StartTime,
+                    EndTime = request.EndTime ?? pattern.EndTime,
+                    ServiceType = request.ServiceType ?? pattern.ServiceType,
+                    RecurrenceRule = request.RecurrenceRule ?? pattern.RecurrenceRule,
+                    HourlyRate = request.HourlyRate ?? pattern.HourlyRate,
+                    IsActive = request.IsActive ?? pattern.IsActive,
+                    Notes = request.Notes ?? pattern.Notes,
+                    CreatedAt = DateTime.UtcNow
+                };
+
+                _context.SchedulePatterns.Add(unifiedPattern);
                 break;
 
             case UpdateScope.ThisAndForward:
                 if (!request.OccurrenceDate.HasValue)
                     throw new ArgumentException("OccurrenceDate is required for ThisAndForward scope");
 
-                // Split schedule at occurrence date
-                var schedule = pattern.Schedule;
-                schedule.EndDate = request.OccurrenceDate.Value.AddDays(-1);
+                var occurrenceDateForward = request.OccurrenceDate.Value;
+                var dayBeforeForward = occurrenceDateForward.AddDays(-1);
 
-                var newSchedule = new Schedule
-                {
-                    ClientId = schedule.ClientId,
-                    StartDate = request.OccurrenceDate.Value,
-                    EndDate = schedule.EndDate,
-                    CreatedAt = DateTime.UtcNow
-                };
+                // Get ALL patterns in this schedule
+                var allPatternsForward = await _context.SchedulePatterns
+                    .Where(p => p.ScheduleId == scheduleId)
+                    .OrderBy(p => p.StartDate)
+                    .ToListAsync();
 
-                // Copy all patterns to new schedule
-                foreach (var oldPattern in schedule.Patterns)
+                // Delete ALL patterns in this schedule
+                _context.SchedulePatterns.RemoveRange(allPatternsForward);
+
+                // Recreate patterns: keep "before" parts and combine all "forward" parts into ONE pattern
+                DateTime? forwardStartDate = null;
+                DateTime? forwardEndDate = null;
+
+                foreach (var p in allPatternsForward)
                 {
-                    var newPattern = new SchedulePattern
+                    // Pattern ends BEFORE occurrence → keep it as-is with original settings
+                    if (p.EndDate < occurrenceDateForward)
                     {
-                        CaregiverId = oldPattern.PatternId == patternId && request.CaregiverId.HasValue 
-                            ? request.CaregiverId.Value 
-                            : oldPattern.CaregiverId,
-                        StartDate = oldPattern.PatternId == patternId && request.StartDate.HasValue 
-                            ? request.StartDate.Value 
-                            : request.OccurrenceDate.Value,
-                        EndDate = oldPattern.PatternId == patternId && request.EndDate.HasValue 
-                            ? request.EndDate.Value 
-                            : oldPattern.EndDate,
-                        StartTime = oldPattern.PatternId == patternId && request.StartTime.HasValue 
-                            ? request.StartTime.Value 
-                            : oldPattern.StartTime,
-                        EndTime = oldPattern.PatternId == patternId && request.EndTime.HasValue 
-                            ? request.EndTime.Value 
-                            : oldPattern.EndTime,
-                        ServiceType = oldPattern.PatternId == patternId && request.ServiceType != null 
-                            ? request.ServiceType 
-                            : oldPattern.ServiceType,
-                        RecurrenceRule = oldPattern.PatternId == patternId && request.RecurrenceRule != null 
-                            ? request.RecurrenceRule 
-                            : oldPattern.RecurrenceRule,
-                        HourlyRate = oldPattern.PatternId == patternId && request.HourlyRate.HasValue 
-                            ? request.HourlyRate.Value 
-                            : oldPattern.HourlyRate,
-                        IsActive = oldPattern.PatternId == patternId && request.IsActive.HasValue 
-                            ? request.IsActive.Value 
-                            : oldPattern.IsActive,
-                        Notes = oldPattern.PatternId == patternId && request.Notes != null 
-                            ? request.Notes 
-                            : oldPattern.Notes,
-                        CreatedAt = DateTime.UtcNow
-                    };
+                        var beforePattern = new SchedulePattern
+                        {
+                            ScheduleId = scheduleId,
+                            CaregiverId = p.CaregiverId,
+                            StartDate = p.StartDate,
+                            EndDate = p.EndDate,
+                            StartTime = p.StartTime,
+                            EndTime = p.EndTime,
+                            ServiceType = p.ServiceType,
+                            RecurrenceRule = p.RecurrenceRule,
+                            HourlyRate = p.HourlyRate,
+                            IsActive = p.IsActive,
+                            Notes = p.Notes,
+                            CreatedAt = DateTime.UtcNow
+                        };
+                        _context.SchedulePatterns.Add(beforePattern);
+                    }
+                    // Pattern SPANS occurrence → keep "before" part, track forward range
+                    else if (p.StartDate < occurrenceDateForward && p.EndDate >= occurrenceDateForward)
+                    {
+                        // Create "before" part with original settings
+                        var spanBeforePattern = new SchedulePattern
+                        {
+                            ScheduleId = scheduleId,
+                            CaregiverId = p.CaregiverId,
+                            StartDate = p.StartDate,
+                            EndDate = dayBeforeForward,
+                            StartTime = p.StartTime,
+                            EndTime = p.EndTime,
+                            ServiceType = p.ServiceType,
+                            RecurrenceRule = p.RecurrenceRule,
+                            HourlyRate = p.HourlyRate,
+                            IsActive = p.IsActive,
+                            Notes = p.Notes,
+                            CreatedAt = DateTime.UtcNow
+                        };
+                        _context.SchedulePatterns.Add(spanBeforePattern);
 
-                    newSchedule.Patterns.Add(newPattern);
+                        // Track forward range
+                        if (!forwardStartDate.HasValue || occurrenceDateForward < forwardStartDate.Value)
+                            forwardStartDate = occurrenceDateForward;
+                        if (!forwardEndDate.HasValue || p.EndDate > forwardEndDate.Value)
+                            forwardEndDate = p.EndDate;
+                    }
+                    // Pattern starts ON OR AFTER occurrence → track for combined forward pattern
+                    else if (p.StartDate >= occurrenceDateForward)
+                    {
+                        if (!forwardStartDate.HasValue || p.StartDate < forwardStartDate.Value)
+                            forwardStartDate = p.StartDate;
+                        if (!forwardEndDate.HasValue || p.EndDate > forwardEndDate.Value)
+                            forwardEndDate = p.EndDate;
+                    }
                 }
 
-                _context.Schedules.Add(newSchedule);
+                // Create ONE combined forward pattern with NEW settings
+                if (forwardStartDate.HasValue && forwardEndDate.HasValue)
+                {
+                    var combinedForwardPattern = new SchedulePattern
+                    {
+                        ScheduleId = scheduleId,
+                        CaregiverId = request.CaregiverId ?? pattern.CaregiverId,
+                        StartDate = forwardStartDate.Value,
+                        EndDate = forwardEndDate.Value,
+                        StartTime = request.StartTime ?? pattern.StartTime,
+                        EndTime = request.EndTime ?? pattern.EndTime,
+                        ServiceType = request.ServiceType ?? pattern.ServiceType,
+                        RecurrenceRule = request.RecurrenceRule ?? pattern.RecurrenceRule,
+                        HourlyRate = request.HourlyRate ?? pattern.HourlyRate,
+                        IsActive = request.IsActive ?? pattern.IsActive,
+                        Notes = request.Notes ?? pattern.Notes,
+                        CreatedAt = DateTime.UtcNow
+                    };
+                    _context.SchedulePatterns.Add(combinedForwardPattern);
+                }
                 break;
 
             case UpdateScope.ThisOnly:
@@ -330,17 +392,13 @@ public class ScheduleService : IScheduleService
                     throw new ArgumentException("OccurrenceDate is required for ThisOnly scope");
 
                 var occDate = request.OccurrenceDate.Value;
-                var originalEndDate = pattern.EndDate; // Save original end date before modifying
-                
-                // Part 1: Keep original pattern but end it one day before occurrence (if pattern starts before)
-                if (pattern.StartDate < occDate)
+                var dayBefore = occDate.AddDays(-1);
+                var dayAfter = occDate.AddDays(1);
+
+                // Check if this is a single-day pattern matching the occurrence
+                if (pattern.StartDate == occDate && originalEndDate == occDate)
                 {
-                    pattern.EndDate = occDate.AddDays(-1);
-                    pattern.ModifiedAt = DateTime.UtcNow;
-                }
-                else if (pattern.StartDate == occDate && originalEndDate == occDate)
-                {
-                    // Single day pattern matching the occurrence - just modify it in place
+                    // Single day pattern - just update it in place
                     if (request.CaregiverId.HasValue) pattern.CaregiverId = request.CaregiverId.Value;
                     if (request.StartDate.HasValue) pattern.StartDate = request.StartDate.Value;
                     if (request.EndDate.HasValue) pattern.EndDate = request.EndDate.Value;
@@ -352,61 +410,221 @@ public class ScheduleService : IScheduleService
                     if (request.IsActive.HasValue) pattern.IsActive = request.IsActive.Value;
                     if (request.Notes != null) pattern.Notes = request.Notes;
                     pattern.ModifiedAt = DateTime.UtcNow;
-                    break;
                 }
                 else
                 {
-                    // Pattern starts on occurrence but extends beyond - keep it but start after occurrence
-                    pattern.StartDate = occDate.AddDays(1);
-                    pattern.ModifiedAt = DateTime.UtcNow;
-                }
+                    // Multi-day pattern - delete original and create up to 3 new patterns
 
-                // Part 2: Create new pattern for this occurrence only (single day)
-                var thisOnlyPattern = new SchedulePattern
-                {
-                    ScheduleId = pattern.ScheduleId,
-                    CaregiverId = request.CaregiverId ?? pattern.CaregiverId,
-                    StartDate = occDate,
-                    EndDate = occDate,
-                    StartTime = request.StartTime ?? pattern.StartTime,
-                    EndTime = request.EndTime ?? pattern.EndTime,
-                    ServiceType = request.ServiceType ?? pattern.ServiceType,
-                    RecurrenceRule = "1 1 0", // Single occurrence
-                    HourlyRate = request.HourlyRate ?? pattern.HourlyRate,
-                    IsActive = request.IsActive ?? pattern.IsActive,
-                    Notes = request.Notes ?? pattern.Notes,
-                    CreatedAt = DateTime.UtcNow
-                };
-                _context.SchedulePatterns.Add(thisOnlyPattern);
+                    // Delete the original pattern
+                    _context.SchedulePatterns.Remove(pattern);
 
-                // Part 3: Create new pattern for dates after occurrence (if original pattern extended beyond)
-                if (originalEndDate > occDate)
-                {
-                    var afterPattern = new SchedulePattern
+                    // Part 1: "Before" pattern (if original starts before occurrence)
+                    if (pattern.StartDate < occDate)
                     {
-                        ScheduleId = pattern.ScheduleId,
-                        CaregiverId = pattern.CaregiverId,
-                        StartDate = occDate.AddDays(1),
-                        EndDate = originalEndDate, // Use original end date
-                        StartTime = pattern.StartTime,
-                        EndTime = pattern.EndTime,
-                        ServiceType = pattern.ServiceType,
-                        RecurrenceRule = pattern.RecurrenceRule,
-                        HourlyRate = pattern.HourlyRate,
-                        IsActive = pattern.IsActive,
-                        Notes = pattern.Notes,
+                        var beforePatternOnly = new SchedulePattern
+                        {
+                            ScheduleId = scheduleId,
+                            CaregiverId = pattern.CaregiverId,
+                            StartDate = pattern.StartDate,
+                            EndDate = dayBefore,
+                            StartTime = pattern.StartTime,
+                            EndTime = pattern.EndTime,
+                            ServiceType = pattern.ServiceType,
+                            RecurrenceRule = pattern.RecurrenceRule,
+                            HourlyRate = pattern.HourlyRate,
+                            IsActive = pattern.IsActive,
+                            Notes = pattern.Notes,
+                            CreatedAt = DateTime.UtcNow
+                        };
+                        _context.SchedulePatterns.Add(beforePatternOnly);
+                    }
+
+                    // Part 2: "This occurrence" pattern (single day with updated values)
+                    var thisOnlyPattern = new SchedulePattern
+                    {
+                        ScheduleId = scheduleId,
+                        CaregiverId = request.CaregiverId ?? pattern.CaregiverId,
+                        StartDate = occDate,
+                        EndDate = occDate,
+                        StartTime = request.StartTime ?? pattern.StartTime,
+                        EndTime = request.EndTime ?? pattern.EndTime,
+                        ServiceType = request.ServiceType ?? pattern.ServiceType,
+                        RecurrenceRule = "1 1 0", // Single occurrence
+                        HourlyRate = request.HourlyRate ?? pattern.HourlyRate,
+                        IsActive = request.IsActive ?? pattern.IsActive,
+                        Notes = request.Notes ?? pattern.Notes,
                         CreatedAt = DateTime.UtcNow
                     };
-                    _context.SchedulePatterns.Add(afterPattern);
+                    _context.SchedulePatterns.Add(thisOnlyPattern);
+
+                    // Part 3: "After" pattern (if original extends beyond occurrence)
+                    if (originalEndDate > occDate)
+                    {
+                        var afterPatternOnly = new SchedulePattern
+                        {
+                            ScheduleId = scheduleId,
+                            CaregiverId = pattern.CaregiverId,
+                            StartDate = dayAfter,
+                            EndDate = originalEndDate,
+                            StartTime = pattern.StartTime,
+                            EndTime = pattern.EndTime,
+                            ServiceType = pattern.ServiceType,
+                            RecurrenceRule = pattern.RecurrenceRule,
+                            HourlyRate = pattern.HourlyRate,
+                            IsActive = pattern.IsActive,
+                            Notes = pattern.Notes,
+                            CreatedAt = DateTime.UtcNow
+                        };
+                        _context.SchedulePatterns.Add(afterPatternOnly);
+                    }
                 }
                 break;
         }
 
-        pattern.ModifiedAt = DateTime.UtcNow;
         await _context.SaveChangesAsync();
 
-        return await GetScheduleByIdAsync(pattern.ScheduleId);
+        // Return the updated schedule
+        return await GetScheduleByIdAsync(scheduleId);
     }
+
+
+    //public async Task<ScheduleResponse?> UpdateSchedulePatternAsync(int patternId, UpdateSchedulePatternRequest request)
+    //{
+    //    var pattern = await _context.SchedulePatterns
+    //        .Include(p => p.Schedule)
+    //        .FirstOrDefaultAsync(p => p.PatternId == patternId);
+
+    //    if (pattern == null) return null;
+
+    //    switch (request.Scope)
+    //    {
+    //        case UpdateScope.AllOccurrences:
+    //            if (request.CaregiverId.HasValue) pattern.CaregiverId = request.CaregiverId.Value;
+    //            if (request.StartDate.HasValue) pattern.StartDate = request.StartDate.Value;
+    //            if (request.EndDate.HasValue) pattern.EndDate = request.EndDate.Value;
+    //            if (request.StartTime.HasValue) pattern.StartTime = request.StartTime.Value;
+    //            if (request.EndTime.HasValue) pattern.EndTime = request.EndTime.Value;
+    //            if (request.ServiceType != null) pattern.ServiceType = request.ServiceType;
+    //            if (request.RecurrenceRule != null) pattern.RecurrenceRule = request.RecurrenceRule;
+    //            if (request.HourlyRate.HasValue) pattern.HourlyRate = request.HourlyRate.Value;
+    //            if (request.IsActive.HasValue) pattern.IsActive = request.IsActive.Value;
+    //            if (request.Notes != null) pattern.Notes = request.Notes;
+    //            break;
+
+    //        case UpdateScope.ThisAndForward:
+    //            if (!request.OccurrenceDate.HasValue)
+    //                throw new ArgumentException("OccurrenceDate is required for ThisAndForward scope");
+
+    //            // Save original pattern dates before modification
+    //            var originalPatternEndDate = pattern.EndDate;
+    //            var occurrenceDate = request.OccurrenceDate.Value;
+
+    //            // Step 1: End the old pattern one day before the occurrence
+    //            pattern.EndDate = occurrenceDate.AddDays(-1);
+    //            pattern.ModifiedAt = DateTime.UtcNow;
+
+    //            // Step 2: Create new pattern for this and future occurrences (same schedule)
+    //            var newPattern = new SchedulePattern
+    //            {
+    //                ScheduleId = pattern.ScheduleId, // Keep in same schedule
+    //                CaregiverId = request.CaregiverId ?? pattern.CaregiverId,
+    //                StartDate = occurrenceDate, // Start from occurrence date
+    //                EndDate = request.EndDate ?? originalPatternEndDate, // Use requested or original end date
+    //                StartTime = request.StartTime ?? pattern.StartTime,
+    //                EndTime = request.EndTime ?? pattern.EndTime,
+    //                ServiceType = request.ServiceType ?? pattern.ServiceType,
+    //                RecurrenceRule = request.RecurrenceRule ?? pattern.RecurrenceRule,
+    //                HourlyRate = request.HourlyRate ?? pattern.HourlyRate,
+    //                IsActive = request.IsActive ?? pattern.IsActive,
+    //                Notes = request.Notes ?? pattern.Notes,
+    //                CreatedAt = DateTime.UtcNow
+    //            };
+
+    //            _context.SchedulePatterns.Add(newPattern);
+    //            break;
+
+    //        case UpdateScope.ThisOnly:
+    //            if (!request.OccurrenceDate.HasValue)
+    //                throw new ArgumentException("OccurrenceDate is required for ThisOnly scope");
+
+    //            var occDate = request.OccurrenceDate.Value;
+    //            var originalEndDate = pattern.EndDate; // Save original end date before modifying
+
+    //            // Part 1: Keep original pattern but end it one day before occurrence (if pattern starts before)
+    //            if (pattern.StartDate < occDate)
+    //            {
+    //                pattern.EndDate = occDate.AddDays(-1);
+    //                pattern.ModifiedAt = DateTime.UtcNow;
+    //            }
+    //            else if (pattern.StartDate == occDate && originalEndDate == occDate)
+    //            {
+    //                // Single day pattern matching the occurrence - just modify it in place
+    //                if (request.CaregiverId.HasValue) pattern.CaregiverId = request.CaregiverId.Value;
+    //                if (request.StartDate.HasValue) pattern.StartDate = request.StartDate.Value;
+    //                if (request.EndDate.HasValue) pattern.EndDate = request.EndDate.Value;
+    //                if (request.StartTime.HasValue) pattern.StartTime = request.StartTime.Value;
+    //                if (request.EndTime.HasValue) pattern.EndTime = request.EndTime.Value;
+    //                if (request.ServiceType != null) pattern.ServiceType = request.ServiceType;
+    //                if (request.RecurrenceRule != null) pattern.RecurrenceRule = request.RecurrenceRule;
+    //                if (request.HourlyRate.HasValue) pattern.HourlyRate = request.HourlyRate.Value;
+    //                if (request.IsActive.HasValue) pattern.IsActive = request.IsActive.Value;
+    //                if (request.Notes != null) pattern.Notes = request.Notes;
+    //                pattern.ModifiedAt = DateTime.UtcNow;
+    //                break;
+    //            }
+    //            else
+    //            {
+    //                // Pattern starts on occurrence but extends beyond - keep it but start after occurrence
+    //                pattern.StartDate = occDate.AddDays(1);
+    //                pattern.ModifiedAt = DateTime.UtcNow;
+    //            }
+
+    //            // Part 2: Create new pattern for this occurrence only (single day)
+    //            var thisOnlyPattern = new SchedulePattern
+    //            {
+    //                ScheduleId = pattern.ScheduleId,
+    //                CaregiverId = request.CaregiverId ?? pattern.CaregiverId,
+    //                StartDate = occDate,
+    //                EndDate = occDate,
+    //                StartTime = request.StartTime ?? pattern.StartTime,
+    //                EndTime = request.EndTime ?? pattern.EndTime,
+    //                ServiceType = request.ServiceType ?? pattern.ServiceType,
+    //                RecurrenceRule = "1 1 0", // Single occurrence
+    //                HourlyRate = request.HourlyRate ?? pattern.HourlyRate,
+    //                IsActive = request.IsActive ?? pattern.IsActive,
+    //                Notes = request.Notes ?? pattern.Notes,
+    //                CreatedAt = DateTime.UtcNow
+    //            };
+    //            _context.SchedulePatterns.Add(thisOnlyPattern);
+
+    //            // Part 3: Create new pattern for dates after occurrence (if original pattern extended beyond)
+    //            if (originalEndDate > occDate)
+    //            {
+    //                var afterPattern = new SchedulePattern
+    //                {
+    //                    ScheduleId = pattern.ScheduleId,
+    //                    CaregiverId = pattern.CaregiverId,
+    //                    StartDate = occDate.AddDays(1),
+    //                    EndDate = originalEndDate, // Use original end date
+    //                    StartTime = pattern.StartTime,
+    //                    EndTime = pattern.EndTime,
+    //                    ServiceType = pattern.ServiceType,
+    //                    RecurrenceRule = pattern.RecurrenceRule,
+    //                    HourlyRate = pattern.HourlyRate,
+    //                    IsActive = pattern.IsActive,
+    //                    Notes = pattern.Notes,
+    //                    CreatedAt = DateTime.UtcNow
+    //                };
+    //                _context.SchedulePatterns.Add(afterPattern);
+    //            }
+    //            break;
+    //    }
+
+    //    pattern.ModifiedAt = DateTime.UtcNow;
+    //    await _context.SaveChangesAsync();
+
+    //    return await GetScheduleByIdAsync(pattern.ScheduleId);
+    //}
 
     public async Task<bool> DeleteScheduleAsync(int scheduleId)
     {
@@ -446,7 +664,7 @@ public class ScheduleService : IScheduleService
                     throw new ArgumentException("OccurrenceDate is required for ThisOnly scope");
 
                 var occDate = occurrenceDate.Value;
-                
+
                 // Part 1: Keep original pattern but end it one day before occurrence
                 if (pattern.StartDate < occDate)
                 {

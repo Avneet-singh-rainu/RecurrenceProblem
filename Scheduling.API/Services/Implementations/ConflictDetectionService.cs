@@ -385,34 +385,34 @@ namespace Scheduling.API.Services.Implementations
                 };
 
                 // Categorize into response sections
-                //switch (conflict.Type)
-                //{
-                //    case ConflictType.ScheduleOverlap:
-                //        response.ScheduleConflict.Add(new ScheduleConflictDetail
-                //        {
-                //            ConflictType = "Schedule",
-                //            Description = conflict.Description,
-                //            Mode = 1,
-                //            ConflictDate = conflict.AffectedDate,
-                //            CaregiverName = conflict.CaregiverName,
-                //            ExistingClientName = conflict.ClientName
-                //        });
-                //        break;
+                switch (conflict.Type)
+                {
+                    case ConflictType.ScheduleOverlap:
+                        response.ScheduleConflict.Add(new ScheduleConflictDetail
+                        {
+                            ConflictType = "Schedule",
+                            Description = conflict.Description,
+                            Mode = 1,
+                            ConflictDate = conflict.AffectedDate,
+                            CaregiverName = conflict.CaregiverName,
+                            ExistingClientName = conflict.ClientName
+                        });
+                        break;
 
-                //    case ConflictType.ExceedsDailyHourLimit:
-                //    case ConflictType.ExceedsWeeklyHourLimit:
-                //        response.OverTimeConflict.Add(detail);
-                //        break;
+                    case ConflictType.ExceedsDailyHourLimit:
+                    case ConflictType.ExceedsWeeklyHourLimit:
+                        response.OverTimeConflict.Add(detail);
+                        break;
 
-                //    case ConflictType.ClientAuthorizationExpired:
-                //    case ConflictType.ClientAuthorizationHoursExceeded:
-                //        response.AuthorizationConflict.Add(detail);
-                //        break;
+                    case ConflictType.ClientAuthorizationExpired:
+                    case ConflictType.ClientAuthorizationHoursExceeded:
+                        response.AuthorizationConflict.Add(detail);
+                        break;
 
-                //    default:
-                //        response.OtherConflict.Add(detail);
-                //        break;
-                //}
+                    default:
+                        response.OtherConflict.Add(detail);
+                        break;
+                }
             }
 
             // Add developer-friendly view: group conflicts by date
@@ -641,14 +641,7 @@ namespace Scheduling.API.Services.Implementations
             return CalculateDistance(caregiverHomeLocation, currentShift.ClientLocation);
         }
 
-        // =========================================================================
-        // Console Output Helpers for Readability and Color
-        // =========================================================================
-
-
-
-
-
+  
         // Existing helpers (unchanged for brevity)
         private static double CalculateDistance(string location1, string location2)
         {

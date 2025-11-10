@@ -147,6 +147,9 @@ namespace Scheduling.API.Migrations
                         .HasColumnType("datetime2(0)")
                         .HasDefaultValueSql("GETUTCDATE()");
 
+                    b.Property<bool>("IsActive")
+                        .HasColumnType("bit");
+
                     b.Property<string>("Notes")
                         .HasColumnType("nvarchar(max)");
 
@@ -239,6 +242,9 @@ namespace Scheduling.API.Migrations
                         .HasColumnType("int")
                         .HasDefaultValue(16);
 
+                    b.Property<int>("MaxDistanceMiles")
+                        .HasColumnType("int");
+
                     b.Property<int>("MaxWeeklyHours")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("int")
@@ -273,6 +279,9 @@ namespace Scheduling.API.Migrations
                     b.Property<DateTime?>("EndDate")
                         .HasColumnType("date");
 
+                    b.Property<TimeOnly>("EndTime")
+                        .HasColumnType("time");
+
                     b.Property<bool>("IsActive")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("bit")
@@ -287,6 +296,9 @@ namespace Scheduling.API.Migrations
 
                     b.Property<DateTime>("StartDate")
                         .HasColumnType("date");
+
+                    b.Property<TimeOnly>("StartTime")
+                        .HasColumnType("time");
 
                     b.HasKey("UnavailabilityId");
 

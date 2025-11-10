@@ -12,4 +12,5 @@ public class CaregiverConstraints
 
     // Navigation property
     public virtual Caregiver Caregiver { get; set; } = null!;
+    public int MaxDistanceMiles { get; set; } = 10;
 }

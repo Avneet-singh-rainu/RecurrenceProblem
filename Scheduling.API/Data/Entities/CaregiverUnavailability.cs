@@ -13,4 +13,6 @@ public class CaregiverUnavailability
 
     // Navigation property
     public virtual Caregiver Caregiver { get; set; } = null!;
+    public TimeOnly StartTime { get; set; }
+    public TimeOnly EndTime { get; set; }
 }

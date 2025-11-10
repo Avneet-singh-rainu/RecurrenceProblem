@@ -1,13 +1,9 @@
-﻿using System;
+﻿using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.Extensions.Configuration;
 using Npgsql;
-using System.Collections.Generic;
-using System.Linq;
-using System.Diagnostics;
 using RecurrenceProblemSolution.Models;
-using RecurrenceProblemSolution.Repository;
 using RecurrenceProblemSolution.Services;
-using DeletionStrategyType = RecurrenceProblemSolution.Models.DeletionStrategyType;
-using static RecurrenceProblemSolution.Services.ConflictDetectionService;
+
 
 class Program
 {
@@ -28,7 +24,12 @@ class Program
 
     static void Main()
     {
-        var connString = "Host=localhost;Username=postgres;Password=Ninjah2r@123;Database=SimAvn";
+        IConfiguration configuration = new ConfigurationBuilder()
+       .AddUserSecrets<Program>() // Use the type of your Program class or any class in your assembly
+       .Build();
+        var dbPassword = configuration.GetSection("MySecret")["PGPASSWORD"];
+        // Use environment variable for password
+        var connString = $"Host=localhost;Username=postgres;Password={dbPassword};Database=SimAvn";
         using var conn = new NpgsqlConnection(connString);
 
         try

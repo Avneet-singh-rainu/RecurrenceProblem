@@ -12,4 +12,5 @@ public class CaregiverClientPreference
     // Navigation properties
     public virtual Caregiver Caregiver { get; set; } = null!;
     public virtual Client Client { get; set; } = null!;
+    public bool IsActive { get; set; }
 }
