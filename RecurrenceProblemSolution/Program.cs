@@ -24,12 +24,12 @@ class Program
 
     static void Main()
     {
-        IConfiguration configuration = new ConfigurationBuilder()
-       .AddUserSecrets<Program>() // Use the type of your Program class or any class in your assembly
-       .Build();
-        var dbPassword = configuration.GetSection("MySecret")["PGPASSWORD"];
-        // Use environment variable for password
-        var connString = $"Host=localhost;Username=postgres;Password={dbPassword};Database=SimAvn";
+       // IConfiguration configuration = new ConfigurationBuilder()
+       //.AddUserSecrets<Program>() // Use the type of your Program class or any class in your assembly
+       //.Build();
+       // var dbPassword = configuration.GetSection("MySecret")["PGPASSWORD"];
+       // // Use environment variable for password
+        var connString = $"Host=localhost;Username=postgres;Password=Ninjah2r@123;Database=SimAvn";
         using var conn = new NpgsqlConnection(connString);
 
         try

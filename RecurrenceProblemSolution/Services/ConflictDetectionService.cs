@@ -27,21 +27,12 @@ namespace RecurrenceProblemSolution.Services
         /// Time Complexity: O(P*O + N log N + N * P') where P=patterns, O=occurrences/pattern, N=new occurrences, P'=patterns/date.
         /// Space Complexity: O(P*O + N + D) where D=unique dates/weeks.
         /// </summary>
-        public static (List<MaterializedShift> shifts, List<ConflictResult> conflicts) MaterializeAndDetectConflicts(
-            NpgsqlConnection conn,
-            List<PatternData> patterns,
-            DateTime rangeStart,
-            DateTime rangeEnd,
-            CaregiverData caregiverData,
-            NewScheduleRequest newScheduleRequest)
+        public static (List<MaterializedShift> shifts, List<ConflictResult> conflicts) MaterializeAndDetectConflicts(NpgsqlConnection conn, List<PatternData> patterns, DateTime rangeStart, DateTime rangeEnd, CaregiverData caregiverData, NewScheduleRequest newScheduleRequest)
         {
             var overallStopwatch = Stopwatch.StartNew();
             var initialMemory = GC.GetTotalMemory(false);
             var allShifts = new List<MaterializedShift>();
             var conflicts = new List<ConflictResult>();
-
-            Printer.PrintHeader("Starting Conflict Detection (New Approach)", ConsoleColor.Cyan);
-            Console.WriteLine($"New Schedule Range: {newScheduleRequest.StartDate:yyyy-MM-dd} to {newScheduleRequest.EndDate:yyyy-MM-dd}", ConsoleColor.White);
 
             // =========================================================================
             // STEP 1: Calculate extended range with ±7 days threshold
@@ -58,13 +49,9 @@ namespace RecurrenceProblemSolution.Services
             // Initialize dictionaries for tracking hours and patterns
             var dailyHoursDict = new Dictionary<DateTime, double>();
             var weeklyHoursDict = new Dictionary<string, double>();
-            var patternsByDateLookup = new Dictionary<DateTime, List<PatternData>>();
 
             // Get client names for schedules
-            var scheduleClientMap = ScheduleRepository.GetClientNamesForSchedules(
-                conn,
-                patterns.Select(p => p.ScheduleId).Distinct().ToList()
-            );
+            var scheduleClientMap = ScheduleRepository.GetClientNamesForSchedules(conn, patterns.Select(p => p.ScheduleId).Distinct().ToList());
 
             // Get caregiver's home location for distance calculations
             string caregiverHomeLocation = "28.7041,77.1025";
@@ -76,30 +63,17 @@ namespace RecurrenceProblemSolution.Services
             // =========================================================================
             var step2Stopwatch = Stopwatch.StartNew();
             Printer.PrintStepInfo("Materializing existing patterns", $"{patterns.Count} patterns and building dictionaries...", ConsoleColor.Blue);
-            allShifts = MaterializeExistingPatterns(
-                patterns, extendedRangeStart, extendedRangeEnd, excludedDates,
-                dailyHoursDict, weeklyHoursDict, patternsByDateLookup, scheduleClientMap);
+            allShifts = MaterializeExistingPatterns(patterns, extendedRangeStart, extendedRangeEnd, excludedDates, dailyHoursDict, weeklyHoursDict, scheduleClientMap);
             step2Stopwatch.Stop();
             Printer.PrintStepCompleted("STEP 2", "Materialize existing", step2Stopwatch.ElapsedMilliseconds, ConsoleColor.Green);
-            Printer.PrintStepInfo("Daily hours dict", $"{dailyHoursDict.Count} days, Weekly hours dict: {weeklyHoursDict.Count} weeks", ConsoleColor.White);
-
             // =========================================================================
             // STEP 3: Materialize NEW schedule and build weekly hours dictionary
             // =========================================================================
             var step3Stopwatch = Stopwatch.StartNew();
-            var newScheduleOccurrences = MaterializeNewSchedule(newScheduleRequest, extendedRangeStart, extendedRangeEnd);
+            var newScheduleOccurrences = MaterializeNewSchedule(newScheduleRequest, extendedRangeStart, extendedRangeEnd, dailyHoursDict, weeklyHoursDict);
             Printer.PrintStepInfo("Materialized new occurrences", newScheduleOccurrences.Count.ToString(), ConsoleColor.Blue);
 
             var newScheduleDuration = CalculateShiftDuration(newScheduleRequest.StartTime, newScheduleRequest.EndTime);
-
-            // Build weekly hours from daily (existing)
-            BuildWeeklyFromDaily(dailyHoursDict, weeklyHoursDict, WEEK_START_DAY);
-
-            // Add new schedule hours to dictionaries
-            AddNewScheduleToDictionaries(newScheduleOccurrences, newScheduleDuration, dailyHoursDict, weeklyHoursDict, WEEK_START_DAY, newScheduleRequest);
-
-            Printer.PrintStepInfo("Weekly hours dictionary", weeklyHoursDict.Count.ToString() + " weeks", ConsoleColor.White);
-            Printer.PrintStepInfo("Daily hours dictionary updated", dailyHoursDict.Count.ToString() + " days", ConsoleColor.White);
 
             // Create new shifts with cumulatives
             var newShifts = CreateNewShifts(newScheduleOccurrences, newScheduleRequest, newScheduleDuration, dailyHoursDict, weeklyHoursDict, WEEK_START_DAY);
@@ -111,13 +85,10 @@ namespace RecurrenceProblemSolution.Services
             // STEP 4: Sort all shifts by Date, then StartTime
             // =========================================================================
             var step4Stopwatch = Stopwatch.StartNew();
-            allShifts = allShifts
-                .OrderBy(s => s.Date)
-                .ThenBy(s => s.StartTime)
-                .ToList();
+            allShifts = allShifts.OrderBy(s => s.Date).ThenBy(s => s.StartTime).ToList();
             step4Stopwatch.Stop();
+
             Printer.PrintStepCompleted("STEP 4", "Sort all shifts", step4Stopwatch.ElapsedMilliseconds, ConsoleColor.Green);
-            Printer.PrintStepInfo("Total shifts sorted", allShifts.Count.ToString(), ConsoleColor.White);
 
             // =========================================================================
             // STEP 5: Detect conflicts for new schedule shifts (single-pass optimized)
@@ -126,23 +97,11 @@ namespace RecurrenceProblemSolution.Services
             Printer.PrintStepInfo("Detecting conflicts", $"for new schedule shifts (PatternId={newScheduleRequest.PatternId})...", ConsoleColor.Blue);
 
             var overnightShiftsFromPreviousDay = new List<MaterializedShift>();
-            DateTime? prevDate = null;
+
             for (int i = 0; i < allShifts.Count; i++)
             {
                 var shift = allShifts[i];
                 if (!shift.IsNewSchedule) continue; // Skip existing shifts
-
-                // Update overnight list if date changed
-                if (prevDate == null || shift.Date != prevDate)
-                {
-                    var previousDay = shift.Date.AddDays(-1);
-                    overnightShiftsFromPreviousDay = allShifts
-                        .Where(s => !s.IsNewSchedule &&
-                                   s.Date.Date == previousDay.Date &&
-                                   s.EndTime < s.StartTime)
-                        .ToList();
-                    prevDate = shift.Date;
-                }
 
                 // Calculate distance from previous shift (implicit O(1) access via i)
                 double distanceFromPrevious = CalculateDistanceFromPrevious(allShifts, i, shift, caregiverHomeLocation);
@@ -155,9 +114,12 @@ namespace RecurrenceProblemSolution.Services
                     conflicts.AddRange(ConflictDetector.CheckComplianceConflict(shift, caregiverData));
                     conflicts.AddRange(ConflictDetector.CheckClientPreferencesConflict(shift, caregiverData));
                     conflicts.AddRange(ConflictDetector.CheckUnavailabilityConflict(shift, caregiverData));
-                    conflicts.AddRange(ConflictDetector.CheckTimeOverlapConflict(shift, patternsByDateLookup, scheduleClientMap, overnightShiftsFromPreviousDay));
-                    conflicts.AddRange(ConflictDetector.CheckDailyHourLimitConflict(shift, caregiverData));
-                    conflicts.AddRange(ConflictDetector.CheckWeeklyHourLimitConflict(shift, caregiverData));
+                    //conflicts.AddRange(ConflictDetector.CheckTimeOverlapConflict(shift, patternsByDateLookup, scheduleClientMap, overnightShiftsFromPreviousDay));
+                    conflicts.AddRange(ConflictDetector.CheckTimeOverlapWithAdjacentShifts(shift, allShifts, i));
+                    //conflicts.AddRange(ConflictDetector.CheckDailyHourLimitConflict(shift, caregiverData));
+                    //conflicts.AddRange(ConflictDetector.CheckWeeklyHourLimitConflict(shift, caregiverData));
+                    conflicts.AddRange(ConflictDetector.CheckDailyHourLimitConflict(shift, caregiverData, dailyHoursDict));
+                    conflicts.AddRange(ConflictDetector.CheckWeeklyHourLimitConflict(shift, caregiverData, weeklyHoursDict, WEEK_START_DAY));
                 }
             }
             step5Stopwatch.Stop();
@@ -174,15 +136,7 @@ namespace RecurrenceProblemSolution.Services
         /// <summary>
         /// Materializes existing patterns into shifts and populates dictionaries.
         /// </summary>
-        private static List<MaterializedShift> MaterializeExistingPatterns(
-            List<PatternData> patterns,
-            DateTime extendedRangeStart,
-            DateTime extendedRangeEnd,
-            HashSet<(int, DateTime)> excludedDates,
-            Dictionary<DateTime, double> dailyHoursDict,
-            Dictionary<string, double> weeklyHoursDict,
-            Dictionary<DateTime, List<PatternData>> patternsByDateLookup,
-            Dictionary<int, string> scheduleClientMap)
+        private static List<MaterializedShift> MaterializeExistingPatterns(List<PatternData> patterns, DateTime extendedRangeStart, DateTime extendedRangeEnd, HashSet<(int, DateTime)> excludedDates, Dictionary<DateTime, double> dailyHoursDict, Dictionary<string, double> weeklyHoursDict, Dictionary<int, string> scheduleClientMap)
         {
             var allShifts = new List<MaterializedShift>();
             foreach (var pattern in patterns)
@@ -192,11 +146,6 @@ namespace RecurrenceProblemSolution.Services
                 {
                     if (occurrence < extendedRangeStart || occurrence > extendedRangeEnd) continue;
                     if (excludedDates.Contains((pattern.ScheduleId, occurrence))) continue;
-
-                    // Add to patterns lookup
-                    if (!patternsByDateLookup.ContainsKey(occurrence))
-                        patternsByDateLookup[occurrence] = new List<PatternData>();
-                    patternsByDateLookup[occurrence].Add(pattern);
 
                     // Calculate duration and handle overnight
                     var startDateTime = occurrence.Date.Add(pattern.StartTime);
@@ -208,8 +157,8 @@ namespace RecurrenceProblemSolution.Services
                     // Accumulate daily hours
                     AccumulateDailyHours(occurrence.Date, duration, pattern.EndTime < pattern.StartTime, startDateTime, endDateTime, dailyHoursDict);
 
-                    // Accumulate weekly hours
-                    AccumulateWeeklyHours(occurrence.Date, duration, weeklyHoursDict, WEEK_START_DAY);
+                    // ---- weekly ------------------------------------------------
+                    AddToWeekly(occurrence.Date, duration, weeklyHoursDict, WEEK_START_DAY);
 
                     // Create shift
                     string clientName = scheduleClientMap.GetValueOrDefault(pattern.ScheduleId, "");
@@ -263,25 +212,28 @@ namespace RecurrenceProblemSolution.Services
         }
 
         /// <summary>
-        /// Accumulates weekly hours.
-        /// </summary>
-        private static void AccumulateWeeklyHours(DateTime date, double duration, Dictionary<string, double> weeklyHoursDict, DayOfWeek weekStartDay)
-        {
-            var weekStart = GetWeekStartDate(date, weekStartDay);
-            var weekEnd = weekStart.AddDays(6);
-            var weekKey = $"{weekStart:yyyy-MM-dd}_{weekEnd:yyyy-MM-dd}";
-            weeklyHoursDict.TryAdd(weekKey, 0);
-            weeklyHoursDict[weekKey] += duration;
-        }
-
-        /// <summary>
         /// Materializes new schedule occurrences.
         /// </summary>
-        private static List<DateTime> MaterializeNewSchedule(NewScheduleRequest request, DateTime extendedRangeStart, DateTime extendedRangeEnd)
+        private static List<DateTime> MaterializeNewSchedule(NewScheduleRequest request, DateTime extendedRangeStart, DateTime extendedRangeEnd, Dictionary<DateTime, double> dailyHoursDict, Dictionary<string, double> weeklyHoursDict)
         {
-            return RecurrenceMaterializer.Materialize(request.StartDate, request.EndDate, request.RecurrenceRule)
+            var occurrences = RecurrenceMaterializer.Materialize(request.StartDate, request.EndDate, request.RecurrenceRule)
                 .Where(d => d >= extendedRangeStart && d <= extendedRangeEnd)
                 .ToList();
+
+            foreach (var occurrence in occurrences)
+            {
+                var startDateTime = occurrence.Date.Add(request.StartTime);
+                var endDateTime = occurrence.Date.Add(request.EndTime);
+                if (request.EndTime < request.StartTime)
+                    endDateTime = endDateTime.AddDays(1);
+                var duration = (endDateTime - startDateTime).TotalHours;
+
+                // Accumulate daily hours
+                AccumulateDailyHours(occurrence.Date, duration, request.EndTime < request.StartTime, startDateTime, endDateTime, dailyHoursDict);
+                // ---- weekly ------------------------------------------------
+                AddToWeekly(occurrence.Date, duration, weeklyHoursDict, WEEK_START_DAY);
+            }
+            return occurrences;
         }
 
         /// <summary>
@@ -296,71 +248,7 @@ namespace RecurrenceProblemSolution.Services
             }
             return duration;
         }
-
-        /// <summary>
-        /// Builds weekly hours from daily hours.
-        /// </summary>
-        private static void BuildWeeklyFromDaily(Dictionary<DateTime, double> dailyHoursDict, Dictionary<string, double> weeklyHoursDict, DayOfWeek weekStartDay)
-        {
-            foreach (var dayEntry in dailyHoursDict)
-            {
-                var weekStart = GetWeekStartDate(dayEntry.Key, weekStartDay);
-                var weekEnd = weekStart.AddDays(6);
-                var weekKey = $"{weekStart:yyyy-MM-dd}_{weekEnd:yyyy-MM-dd}";
-                weeklyHoursDict.TryAdd(weekKey, 0);
-                weeklyHoursDict[weekKey] += dayEntry.Value;
-            }
-        }
-
-        /// <summary>
-        /// Adds new schedule hours to daily and weekly dictionaries.
-        /// </summary>
-        private static void AddNewScheduleToDictionaries(
-            List<DateTime> occurrences,
-            double newScheduleDuration,
-            Dictionary<DateTime, double> dailyHoursDict,
-            Dictionary<string, double> weeklyHoursDict,
-            DayOfWeek weekStartDay,
-            NewScheduleRequest request)
-        {
-            foreach (var occurrence in occurrences)
-            {
-                // Add to daily hours
-                if (COUNT_OVERNIGHT_ON_CURRENT_DAY)
-                {
-                    dailyHoursDict.TryAdd(occurrence.Date, 0);
-                    dailyHoursDict[occurrence.Date] += newScheduleDuration;
-                }
-                else
-                {
-                    if (request.EndTime < request.StartTime)
-                    {
-                        var startDateTime = occurrence.Date.Add(request.StartTime);
-                        var midnightNextDay = occurrence.Date.AddDays(1);
-                        var hoursOnCurrentDay = (midnightNextDay - startDateTime).TotalHours;
-                        dailyHoursDict.TryAdd(occurrence.Date, 0);
-                        dailyHoursDict[occurrence.Date] += hoursOnCurrentDay;
-                        var nextDay = occurrence.Date.AddDays(1);
-                        var hoursOnNextDay = newScheduleDuration - hoursOnCurrentDay;
-                        dailyHoursDict.TryAdd(nextDay, 0);
-                        dailyHoursDict[nextDay] += hoursOnNextDay;
-                    }
-                    else
-                    {
-                        dailyHoursDict.TryAdd(occurrence.Date, 0);
-                        dailyHoursDict[occurrence.Date] += newScheduleDuration;
-                    }
-                }
-
-                // Add to weekly hours
-                var weekStart = GetWeekStartDate(occurrence.Date, weekStartDay);
-                var weekEnd = weekStart.AddDays(6);
-                var weekKey = $"{weekStart:yyyy-MM-dd}_{weekEnd:yyyy-MM-dd}";
-                weeklyHoursDict.TryAdd(weekKey, 0);
-                weeklyHoursDict[weekKey] += newScheduleDuration;
-            }
-        }
-
+ 
         /// <summary>
         /// Creates new schedule shifts with cumulative hours.
         /// </summary>
@@ -419,14 +307,6 @@ namespace RecurrenceProblemSolution.Services
 
             return CalculateDistance(caregiverHomeLocation, currentShift.ClientLocation);
         }
-
-        // =========================================================================
-        // Console Output Helpers for Readability and Color
-        // =========================================================================
-
-
-
-
 
         /// <summary>
         /// Prints summary and first 10 shifts.
@@ -563,6 +443,16 @@ namespace RecurrenceProblemSolution.Services
             return date.AddDays(-daysFromWeekStart).Date;
         }
 
- 
+        private static void AddToWeekly(
+            DateTime date,
+            double hours,
+            Dictionary<string, double> weeklyHoursDict,
+            DayOfWeek weekStartDay)
+        {
+            var weekStart = GetWeekStartDate(date, weekStartDay);
+            var weekKey = weekStart.ToString("yyyy-MM-dd");          // one-date key is enough
+            weeklyHoursDict.TryAdd(weekKey, 0);
+            weeklyHoursDict[weekKey] += hours;
+        }
     }
 }

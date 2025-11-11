@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using RecurrenceProblemSolution.Models;
@@ -239,4 +239,167 @@ public static class ConflictDetector
         });
         return conflicts;
     }
+
+    public static List<ConflictResult> CheckTimeOverlapWithAdjacentShifts(
+ MaterializedShift current,
+ List<MaterializedShift> allShifts,
+ int currentIndex)
+    {
+        var conflicts = new List<ConflictResult>();
+        if (!current.IsNewSchedule) return conflicts;
+
+        // Helper: Normalize shift to [Start, End) in minutes from midnight
+        static (int StartMin, int EndMin, bool IsOvernight) Normalize(MaterializedShift s)
+        {
+            int start = (int)s.StartTime.TotalMinutes;
+            int end = (int)s.EndTime.TotalMinutes;
+            bool overnight = end < start;
+            if (overnight) end += 1440; // 24*60
+            return (start, end, overnight);
+        }
+
+        var (currStart, currEnd, currOvernight) = Normalize(current);
+
+        // Check previous shift
+        if (currentIndex > 0)
+        {
+            var prev = allShifts[currentIndex - 1];
+            if (!prev.IsNewSchedule)
+            {
+                var (prevStart, prevEnd, prevOvernight) = Normalize(prev);
+
+                // Case 1: Same day
+                if (prev.Date.Date == current.Date.Date)
+                {
+                    if (IntervalsOverlap(currStart, currEnd, prevStart, prevEnd))
+                        conflicts.Add(CreateOverlap(current, prev, "overlapping", "same day (prev)"));
+                    else if (currStart == prevEnd || prevStart == currEnd)
+                        conflicts.Add(CreateOverlap(current, prev, "adjacent (no break)", "same day (prev)"));
+                }
+                // Case 2: Previous day overnight → current day
+                else if (prev.Date.Date == current.Date.Date.AddDays(-1) && prevOvernight)
+                {
+                    int overlapStart = Math.Max(currStart, 0);
+                    int overlapEnd = Math.Min(currEnd, prevEnd);
+                    if (overlapStart < overlapEnd)
+                        conflicts.Add(CreateOverlap(current, prev, "overlapping", "overnight from previous day"));
+                    else if (currStart == prevEnd % 1440)
+                        conflicts.Add(CreateOverlap(current, prev, "adjacent (no break)", "overnight from previous day"));
+                }
+            }
+        }
+
+        // Check next shift
+        if (currentIndex < allShifts.Count - 1)
+        {
+            var next = allShifts[currentIndex + 1];
+            if (!next.IsNewSchedule)
+            {
+                var (nextStart, nextEnd, nextOvernight) = Normalize(next);
+
+                // Case 3: Same day
+                if (next.Date.Date == current.Date.Date)
+                {
+                    if (IntervalsOverlap(currStart, currEnd, nextStart, nextEnd))
+                        conflicts.Add(CreateOverlap(current, next, "overlapping", "same day (next)"));
+                    else if (currEnd == nextStart || nextEnd == currStart)
+                        conflicts.Add(CreateOverlap(current, next, "adjacent (no break)", "same day (next)"));
+                }
+                // Case 4: Current day overnight → next day
+                else if (next.Date.Date == current.Date.Date.AddDays(1) && currOvernight)
+                {
+                    int overlapStart = Math.Max(0, nextStart);
+                    int overlapEnd = Math.Min(currEnd - 1440, nextEnd);
+                    if (overlapStart < overlapEnd)
+                        conflicts.Add(CreateOverlap(current, next, "overlapping", "overnight to next day"));
+                    else if ((currEnd - 1440) == nextStart)
+                        conflicts.Add(CreateOverlap(current, next, "adjacent (no break)", "overnight to next day"));
+                }
+            }
+        }
+
+        return conflicts;
+    }
+
+    // Helper: Do two intervals [a1,a2) and [b1,b2) overlap?
+    private static bool IntervalsOverlap(int a1, int a2, int b1, int b2)
+    {
+        return a1 < b2 && b1 < a2;
+    }
+
+    private static ConflictResult CreateOverlap(
+        MaterializedShift newShift, MaterializedShift existing,
+        string type, string context)
+    {
+        return new ConflictResult
+        {
+            Type = ConflictType.ScheduleOverlap,
+            Description = $"New task has {type} time with existing shift {context} on {newShift.Date:yyyy-MM-dd}: " +
+                        $"New: {newShift.StartTime:hh\\:mm}-{newShift.EndTime:hh\\:mm}, " +
+                        $"Existing: {existing.StartTime:hh\\:mm}-{existing.EndTime:hh\\:mm} " +
+                        $"(Schedule {existing.ScheduleId}, Pattern {existing.PatternId}, Client: {existing.ClientName})",
+            AffectedDate = newShift.Date,
+            CaregiverName = newShift.CaregiverName,
+            ClientName = existing.ClientName,
+            Severity = "High"
+        };
+    }
+
+    public static List<ConflictResult> CheckDailyHourLimitConflict(
+    MaterializedShift shift,
+    CaregiverData caregiverData,
+    Dictionary<DateTime, double> dailyHoursDict)
+    {
+        var conflicts = new List<ConflictResult>();
+        var totalDaily = dailyHoursDict.GetValueOrDefault(shift.Date.Date, 0.0);
+
+        if (totalDaily > caregiverData.MaxDailyHours)
+        {
+            conflicts.Add(new ConflictResult
+            {
+                Type = ConflictType.ExceedsDailyHourLimit,
+                Description = $"Daily hours {totalDaily:F1}h exceed limit {caregiverData.MaxDailyHours}h",
+                AffectedDate = shift.Date,
+                CaregiverName = shift.CaregiverName,
+                ClientName = shift.ClientName,
+                Severity = "High"
+            });
+        }
+        return conflicts;
+    }
+
+    public static List<ConflictResult> CheckWeeklyHourLimitConflict(
+    MaterializedShift shift,
+    CaregiverData caregiverData,
+    Dictionary<string, double> weeklyHoursDict,
+    DayOfWeek weekStartDay)
+    {
+        var conflicts = new List<ConflictResult>();
+        var weekStart = GetWeekStartDate(shift.Date, weekStartDay);
+        var weekKey = weekStart.ToString("yyyy-MM-dd");
+        var totalWeekly = weeklyHoursDict.GetValueOrDefault(weekKey, 0.0);
+
+        if (totalWeekly > caregiverData.MaxWeeklyHours)
+        {
+            conflicts.Add(new ConflictResult
+            {
+                Type = ConflictType.ExceedsWeeklyHourLimit,
+                Description = $"Weekly hours {totalWeekly:F1}h exceed limit {caregiverData.MaxWeeklyHours}h (week starting {weekStart:yyyy-MM-dd})",
+                AffectedDate = shift.Date,
+                CaregiverName = shift.CaregiverName,
+                ClientName = shift.ClientName,
+                Severity = "High"
+            });
+        }
+        return conflicts;
+    }
+
+ 
+
+    private static DateTime GetWeekStartDate(DateTime date, DayOfWeek weekStartDay)
+    {
+        int daysFromWeekStart = ((int)date.DayOfWeek - (int)weekStartDay + 7) % 7;
+        return date.AddDays(-daysFromWeekStart).Date;
+    }
+
 }

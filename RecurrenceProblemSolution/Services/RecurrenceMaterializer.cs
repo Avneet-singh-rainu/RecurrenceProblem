@@ -39,7 +39,7 @@ namespace RecurrenceProblemSolution.Services
             }
             return result;
         }
-        private static List<DateTime> MaterializeInternal(DateTime start, DateTime end, string rule)
+        public static List<DateTime> MaterializeInternal(DateTime start, DateTime end, string rule)
         {
             var result = new List<DateTime>();
             if (string.IsNullOrWhiteSpace(rule)) return result;
