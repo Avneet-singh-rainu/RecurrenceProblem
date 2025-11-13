@@ -194,7 +194,7 @@ namespace RecurrenceProblemSolution.Services
             };
 
             // Use unified conflict detection - single-pass optimization
-            var (shifts, conflicts) = ConflictDetectionService.MaterializeAndDetectConflicts(
+            var (shifts, conflicts,usageSummary) = ConflictDetectionService.MaterializeAndDetectConflicts(
                 conn,
                 patterns,
                 checkStartDate,

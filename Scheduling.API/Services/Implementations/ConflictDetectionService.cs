@@ -1,5 +1,6 @@
-using Microsoft.AspNetCore.Http.HttpResults;
+﻿using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.FileSystemGlobbing.Internal;
 using Scheduling.API.Data;
 using Scheduling.API.Data.Entities;
 using Scheduling.API.DTOs.Requests;
@@ -94,6 +95,23 @@ namespace Scheduling.API.Services.Implementations
 
             // Load all existing patterns for these caregivers in the extended range
             var existingPatterns = await LoadExistingPatterns(caregiverIds.ToList(), extendedStart, extendedEnd, request.ScheduleId);
+
+            // CRITICAL: Split the pattern being updated based on update type
+            // This simulates the final state BEFORE database changes
+            if (request.ScheduleId > 0)
+            {
+                existingPatterns = SplitPatternBeforeConflictDetection(
+                    existingPatterns,
+                    request.request.Scope,
+                    request.request.OccurrenceDate,
+                    request.patternId,
+                    request.request.StartTime,
+                    request.request.EndTime,
+                    request.request.RecurrenceRule,
+                    request.request.CaregiverId,
+                    request.request.CaregiverId.ToString()
+                    );
+            }
 
             // Materialize and detect conflicts (5-step process) - use first caregiver data for now
             var firstCaregiverData = caregiverDataMap.Values.FirstOrDefault() ?? new CaregiverData();
@@ -641,7 +659,7 @@ namespace Scheduling.API.Services.Implementations
             return CalculateDistance(caregiverHomeLocation, currentShift.ClientLocation);
         }
 
-  
+
         // Existing helpers (unchanged for brevity)
         private static double CalculateDistance(string location1, string location2)
         {
@@ -686,6 +704,146 @@ namespace Scheduling.API.Services.Implementations
         {
             int daysFromWeekStart = ((int)date.DayOfWeek - (int)weekStartDay + 7) % 7;
             return date.AddDays(-daysFromWeekStart).Date;
+        }
+
+
+        private static List<PatternData> SplitPatternBeforeConflictDetection(
+            List<PatternData> patterns,
+            int updateType,
+            DateTime occurrenceDate,
+            int patternIdToUpdate,
+            TimeSpan newStartTime,
+            TimeSpan newEndTime,
+            string newRecurrenceRule,
+            int newCaregiverId,
+            string newCaregiverName)
+        {
+            var result = new List<PatternData>();
+
+            // Get the schedule_id from the pattern being updated
+            int? scheduleIdBeingUpdated = patterns.FirstOrDefault(p => p.PatternId == patternIdToUpdate)?.ScheduleId;
+
+            foreach (var p in patterns)
+            {
+                // For "Update This And Forward", we need to handle ALL patterns in the same schedule
+                bool isInSameSchedule = (scheduleIdBeingUpdated.HasValue && p.ScheduleId == scheduleIdBeingUpdated.Value);
+                bool isThePatternBeingUpdated = (p.PatternId == patternIdToUpdate);
+
+                // For Update Type 2 (This And Forward): Exclude ALL patterns in the schedule that are >= occurrenceDate
+                if (updateType == 2 && isInSameSchedule)
+                {
+                    // If pattern ends BEFORE occurrence date → keep it entirely
+                    if (p.EndDate < occurrenceDate)
+                    {
+                        result.Add(p);
+                        continue;
+                    }
+                    // If pattern SPANS occurrence date → keep only the "before" part
+                    else if (p.StartDate < occurrenceDate && p.EndDate >= occurrenceDate)
+                    {
+                        DateTime before = occurrenceDate.AddDays(-1);
+                        result.Add(new PatternData
+                        {
+                            PatternId = p.PatternId,
+                            ScheduleId = p.ScheduleId,
+                            StartDate = p.StartDate,
+                            EndDate = before,
+                            StartTime = p.StartTime,
+                            EndTime = p.EndTime,
+                            CaregiverId = p.CaregiverId,
+                            CaregiverName = p.CaregiverName,
+                            RecurrenceRule = p.RecurrenceRule,
+                            ServiceType = p.ServiceType
+                        });
+                        continue;
+                    }
+                    // If pattern starts ON OR AFTER occurrence date → EXCLUDE it (don't add)
+                    else if (p.StartDate >= occurrenceDate)
+                    {
+                        // Exclude this pattern - it will have new settings
+                        continue;
+                    }
+                }
+
+                // For other update types, only handle the specific pattern being updated
+                if (!isThePatternBeingUpdated)
+                {
+                    result.Add(p);
+                    continue;
+                }
+
+                // This is the pattern being updated - split it based on updateType
+                bool coversDay = p.StartDate <= occurrenceDate && p.EndDate >= occurrenceDate;
+
+                switch (updateType)
+                {
+                    case 1: // Update This Only — ONLY keep "before" and "after" parts (EXCLUDE the updated day)
+                        if (!coversDay)
+                        {
+                            result.Add(p);
+                            break;
+                        }
+
+                        DateTime before = occurrenceDate.AddDays(-1);
+                        DateTime after = occurrenceDate.AddDays(1);
+
+                        // Part 1: before (original settings) - KEEP for conflict detection
+                        if (p.StartDate < occurrenceDate)
+                        {
+                            result.Add(new PatternData
+                            {
+                                PatternId = p.PatternId,
+                                ScheduleId = p.ScheduleId,
+                                StartDate = p.StartDate,
+                                EndDate = before,
+                                StartTime = p.StartTime,
+                                EndTime = p.EndTime,
+                                CaregiverId = p.CaregiverId,
+                                CaregiverName = p.CaregiverName,
+                                RecurrenceRule = p.RecurrenceRule,
+                                ServiceType = p.ServiceType
+                            });
+                        }
+
+                        // Part 2: selected day (NEW settings) - EXCLUDE (don't add it)
+                        // This is the day being updated, so we don't check conflicts against it
+
+                        // Part 3: after (original settings) - KEEP for conflict detection
+                        if (p.EndDate > occurrenceDate)
+                        {
+                            result.Add(new PatternData
+                            {
+                                PatternId = p.PatternId,
+                                ScheduleId = p.ScheduleId,
+                                StartDate = after,
+                                EndDate = p.EndDate,
+                                StartTime = p.StartTime,
+                                EndTime = p.EndTime,
+                                CaregiverId = p.CaregiverId,
+                                CaregiverName = p.CaregiverName,
+                                RecurrenceRule = p.RecurrenceRule,
+                                ServiceType = p.ServiceType
+                            });
+                        }
+                        break;
+
+                    case 2: // Update This And Forward — Already handled above for ALL patterns in schedule
+                        // This case shouldn't be reached because we handle it earlier
+                        // But just in case, don't add anything
+                        break;
+
+                    case 3: // Update All — EXCLUDE entire pattern (don't add it)
+                        // The entire pattern is being updated with new settings,
+                        // so we don't check conflicts against it
+                        break;
+
+                    default:
+                        result.Add(p);
+                        break;
+                }
+            }
+
+            return result;
         }
 
 

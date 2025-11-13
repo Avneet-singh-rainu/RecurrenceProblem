@@ -72,7 +72,7 @@ namespace RecurrenceProblemSolution.Services
             }
 
             // Now use MaterializeAndDetectConflicts to get existing conflicts
-            var (shifts, existingConflicts) = ConflictDetectionService.MaterializeAndDetectConflicts(
+            var (shifts, existingConflicts,usageSummary) = ConflictDetectionService.MaterializeAndDetectConflicts(
                 conn,
                 patterns,
                 newSchedule.StartDate,
@@ -153,6 +153,8 @@ namespace RecurrenceProblemSolution.Services
                 int scheduleId = ScheduleRepository.InsertSchedule(conn, tran, clientId.Value, startDate, endDate, recurrenceRule);
                 ScheduleRepository.InsertSchedulePattern(conn, tran, scheduleId, startDate, endDate, startTime, endTime,
                     caregiverId.Value, serviceType, recurrenceRule);
+                // insert or update the auth limit
+                RecordPatternAuthorizationUsage(conn, tran, usageSummary, clientId.Value, caregiverId.Value);
                 tran.Commit();
                 Console.WriteLine($"\n✅ Schedule inserted successfully (ID: {scheduleId})");
                 if (conflicts.Any())
@@ -165,6 +167,40 @@ namespace RecurrenceProblemSolution.Services
                 tran.Rollback();
                 Console.WriteLine($"❌ Error: {ex.Message}");
             }
+        }
+        private static void RecordPatternAuthorizationUsage(
+    NpgsqlConnection conn,
+    NpgsqlTransaction tran,
+    PatternUsageSummary summary,
+    int clientId,
+    int caregiverId)
+        {
+            const string sql = @"
+        INSERT INTO public.client_authorization_usage
+            (authorization_id, client_id, caregiver_id, pattern_id,
+             hours_used, visits_used, service_type, notes)
+        VALUES
+            ((
+                SELECT authorization_id
+                FROM public.client_authorization
+                WHERE client_id = @client_id
+                  AND (service_type = @service_type OR @service_type IS NULL)
+                  AND is_active = TRUE
+                LIMIT 1
+             ),
+             @client_id, @caregiver_id, @pattern_id,
+             @hours_used, @visits_used, @service_type,
+             @notes);";
+
+            using var cmd = new NpgsqlCommand(sql, conn, tran);
+            cmd.Parameters.AddWithValue("@client_id", clientId);
+            cmd.Parameters.AddWithValue("@caregiver_id", caregiverId);
+            cmd.Parameters.AddWithValue("@pattern_id", summary.PatternId);
+            cmd.Parameters.AddWithValue("@hours_used", (decimal)summary.TotalHours);
+            cmd.Parameters.AddWithValue("@visits_used", summary.TotalVisits);
+            cmd.Parameters.AddWithValue("@service_type", summary.ServiceType ?? (object)DBNull.Value);
+            cmd.Parameters.AddWithValue("@notes", $"Pattern total: {summary.TotalHours}h, {summary.TotalVisits} visits");
+            cmd.ExecuteNonQuery();
         }
     }
 }

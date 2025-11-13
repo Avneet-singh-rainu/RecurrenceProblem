@@ -1,7 +1,9 @@
-﻿using System;
+﻿using Microsoft.Extensions.Configuration;
+using Npgsql;
+using RecurrenceProblemSolution.Models;
+using System;
 using System.Collections.Generic;
 using System.Linq;
-using RecurrenceProblemSolution.Models;
 
 public static class ConflictDetector
 {
@@ -240,6 +242,97 @@ public static class ConflictDetector
         return conflicts;
     }
 
+    public static List<ConflictResult> CheckAuthorizationLimitConflict(
+    MaterializedShift shift,
+    List<ClientAuthorization> authorizations,
+    double shiftDurationHours,
+    List<MaterializedShift> allShifts,
+    DayOfWeek weekStartDay)                 // NEW
+    {
+        var conflicts = new List<ConflictResult>();
+        if (authorizations == null || !authorizations.Any()) return conflicts;
+
+        var newShifts = allShifts.Where(s => s.IsNewSchedule).ToList();
+        if (!newShifts.Any()) return conflicts;
+
+        // ---- build window totals for the *new* pattern only ----
+        var daily = new Dictionary<DateTime, double>();
+        var weekly = new Dictionary<string, double>();
+        var monthly = new Dictionary<string, double>();
+        var yearly = new Dictionary<int, double>();
+
+        foreach (var s in newShifts)
+        {
+            var day = s.Date.Date;
+            var week = GetWeekStartDate(s.Date, weekStartDay).ToString("yyyy-MM-dd");
+            var month = s.Date.ToString("yyyy-MM");
+            var year = s.Date.Year;
+
+            daily[day] = daily.GetValueOrDefault(day) + s.DurationHours;
+            weekly[week] = weekly.GetValueOrDefault(week) + s.DurationHours;
+            monthly[month] = monthly.GetValueOrDefault(month) + s.DurationHours;
+            yearly[year] = yearly.GetValueOrDefault(year) + s.DurationHours;
+        }
+
+        foreach (var auth in authorizations)
+        {
+            if (shift.Date.Date < auth.AuthStart.Date || shift.Date.Date > auth.AuthEnd.Date)
+                continue;
+
+            double used = 0;
+            string unit = (auth.LimitUnit ?? "").ToLower();
+
+            if (auth.LimitType.Equals("hours", StringComparison.OrdinalIgnoreCase))
+            {
+                used = unit switch
+                {
+                    "daily" => daily.GetValueOrDefault(shift.Date.Date),
+                    "weekly" => weekly.GetValueOrDefault(GetWeekStartDate(shift.Date, weekStartDay).ToString("yyyy-MM-dd")),
+                    "monthly" => monthly.GetValueOrDefault(shift.Date.ToString("yyyy-MM")),
+                    "yearly" => yearly.GetValueOrDefault(shift.Date.Year),
+                    _ => 0
+                };
+            }
+            else if (auth.LimitType.Equals("visits", StringComparison.OrdinalIgnoreCase))
+            {
+                int visits = unit switch
+                {
+                    "daily" => newShifts.Count(s => s.Date.Date == shift.Date.Date),
+                    "weekly" => newShifts.Count(s => GetWeekStartDate(s.Date, weekStartDay) == GetWeekStartDate(shift.Date, weekStartDay)),
+                    "monthly" => newShifts.Count(s => s.Date.ToString("yyyy-MM") == shift.Date.ToString("yyyy-MM")),
+                    "yearly" => newShifts.Count(s => s.Date.Year == shift.Date.Year),
+                    _ => 0
+                };
+                if (visits > auth.LimitValue)
+                {
+                    conflicts.Add(new ConflictResult
+                    {
+                        Type = ConflictType.AuthorizationLimitExceeded,
+                        Description = $"Visit limit exceeded: {visits} > {auth.LimitValue} ({auth.ServiceType}, {unit})",
+                        Severity = "High",
+                        AffectedDate = shift.Date,
+                        ClientName = shift.ClientName
+                    });
+                }
+                continue;
+            }
+
+            if (used > auth.LimitValue)
+            {
+                conflicts.Add(new ConflictResult
+                {
+                    Type = ConflictType.AuthorizationLimitExceeded,
+                    Description = $"Authorization limit exceeded: {used:F1}h > {auth.LimitValue}h ({auth.ServiceType}, {unit})",
+                    Severity = "High",
+                    AffectedDate = shift.Date,
+                    ClientName = shift.ClientName
+                });
+            }
+        }
+
+        return conflicts;
+    }
+
     public static List<ConflictResult> CheckTimeOverlapWithAdjacentShifts(
  MaterializedShift current,
  List<MaterializedShift> allShifts,
@@ -401,5 +494,77 @@ public static class ConflictDetector
         int daysFromWeekStart = ((int)date.DayOfWeek - (int)weekStartDay + 7) % 7;
         return date.AddDays(-daysFromWeekStart).Date;
     }
+    public static List<ConflictResult> CheckAuthorizationLimitConflict(
+     MaterializedShift shift,
+     List<ClientAuthorization> authorizations,
+     // pre-filled usage
+     Dictionary<DateTime, double> dailyHours,
+     Dictionary<string, double> weeklyHours,
+     Dictionary<string, double> monthlyHours,
+     Dictionary<int, double> yearlyHours,
+     Dictionary<DateTime, int> dailyVisits,
+     Dictionary<string, int> weeklyVisits,
+     Dictionary<string, int> monthlyVisits,
+     Dictionary<int, int> yearlyVisits,
+     DayOfWeek weekStartDay)
+    {
+        var conflicts = new List<ConflictResult>();
+        if (authorizations == null || !authorizations.Any()) return conflicts;
 
+        var weekKey = GetWeekStartDate(shift.Date, weekStartDay).ToString("yyyy-MM-dd");
+        var monthKey = shift.Date.ToString("yyyy-MM");
+        var yearKey = shift.Date.Year;
+
+        foreach (var auth in authorizations)
+        {
+            if (shift.Date.Date < auth.AuthStart.Date || shift.Date.Date > auth.AuthEnd.Date)
+                continue;
+
+            string unit = (auth.LimitUnit ?? "").Trim().ToLower();
+
+            if (auth.LimitType.Equals("hours", StringComparison.OrdinalIgnoreCase))
+            {
+                double used = unit switch
+                {
+                    "daily" => dailyHours.GetValueOrDefault(shift.Date.Date),
+                    "weekly" => weeklyHours.GetValueOrDefault(weekKey),
+                    "monthly" => monthlyHours.GetValueOrDefault(monthKey),
+                    "yearly" => yearlyHours.GetValueOrDefault(yearKey),
+                    _ => 0
+                };
+
+                if (used > auth.LimitValue)
+                    conflicts.Add(new ConflictResult
+                    {
+                        Type = ConflictType.AuthorizationLimitExceeded,
+                        Description = $"Auth limit exceeded: {used:F1}h > {auth.LimitValue}h ({auth.ServiceType}, {unit})",
+                        Severity = "High",
+                        AffectedDate = shift.Date,
+                        ClientName = shift.ClientName
+                    });
+            }
+            else if (auth.LimitType.Equals("visits", StringComparison.OrdinalIgnoreCase))
+            {
+                int used = unit switch
+                {
+                    "daily" => dailyVisits.GetValueOrDefault(shift.Date.Date),
+                    "weekly" => weeklyVisits.GetValueOrDefault(weekKey),
+                    "monthly" => monthlyVisits.GetValueOrDefault(monthKey),
+                    "yearly" => yearlyVisits.GetValueOrDefault(yearKey),
+                    _ => 0
+                };
+
+                if (used > auth.LimitValue)
+                    conflicts.Add(new ConflictResult
+                    {
+                        Type = ConflictType.AuthorizationLimitExceeded,
+                        Description = $"Visit limit exceeded: {used} > {auth.LimitValue} ({auth.ServiceType}, {unit})",
+                        Severity = "High",
+                        AffectedDate = shift.Date,
+                        ClientName = shift.ClientName
+                    });
+            }
+        }
+        return conflicts;
+    }
 }

@@ -251,9 +251,25 @@ public class ScheduleService : IScheduleService
 
         if (pattern == null) return null;
 
+        List<PatternForConflictCheck> patternForConflictCheck = pattern;
+
+
+
+
         var scheduleId = pattern.ScheduleId;
         var originalStartDate = pattern.StartDate;
         var originalEndDate = pattern.EndDate;
+
+        var conflictRequest = new ConflictDetectionRequest
+        {
+            patternId = patternId,
+            request = request,
+            Patterns = patternForConflictCheck,
+            ScheduleId = pattern.ScheduleId
+        };
+
+
+        var conflicts = await _conflictDetectionService.DetectConflictsAsync(conflictRequest);
 
         switch (request.Scope)
         {

@@ -11,6 +11,15 @@ namespace RecurrenceProblemSolution.Models
         public DateTime AuthorizationStart { get; set; }
         public DateTime AuthorizationEnd { get; set; }
         public int TotalAuthorizedHours { get; set; }
+        public int AuthorizationId { get; set; }
+        public int ClientId { get; set; }
+        public string ServiceType { get; set; } = string.Empty;
+        public string LimitType { get; set; } = string.Empty;   // "Hours" | "Visits"
+        public string LimitUnit { get; set; } = string.Empty;   // "Day" | "Week" | "Month" | "Year" | "Authorization"
+        public double LimitValue { get; set; }
+        public DateTime AuthStart { get; set; }
+        public DateTime AuthEnd { get; set; }
+        public bool IsActive { get; set; }
     }
 
     public class ScheduleOccurrence

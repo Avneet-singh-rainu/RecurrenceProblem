@@ -27,13 +27,14 @@ namespace RecurrenceProblemSolution.Services
         /// Time Complexity: O(P*O + N log N + N * P') where P=patterns, O=occurrences/pattern, N=new occurrences, P'=patterns/date.
         /// Space Complexity: O(P*O + N + D) where D=unique dates/weeks.
         /// </summary>
-        public static (List<MaterializedShift> shifts, List<ConflictResult> conflicts) MaterializeAndDetectConflicts(NpgsqlConnection conn, List<PatternData> patterns, DateTime rangeStart, DateTime rangeEnd, CaregiverData caregiverData, NewScheduleRequest newScheduleRequest)
+        public static (List<MaterializedShift> shifts, List<ConflictResult> conflicts, PatternUsageSummary usageSummary) MaterializeAndDetectConflicts(NpgsqlConnection conn, List<PatternData> patterns, DateTime rangeStart, DateTime rangeEnd, CaregiverData caregiverData, NewScheduleRequest newScheduleRequest)
         {
             var overallStopwatch = Stopwatch.StartNew();
             var initialMemory = GC.GetTotalMemory(false);
             var allShifts = new List<MaterializedShift>();
             var conflicts = new List<ConflictResult>();
-
+            var shiftDurationHours = CalculateShiftDuration(newScheduleRequest.StartTime, newScheduleRequest.EndTime);
+            var clientId = GetClientId(conn, newScheduleRequest.ClientName);
             // =========================================================================
             // STEP 1: Calculate extended range with ±7 days threshold
             // =========================================================================
@@ -46,9 +47,33 @@ namespace RecurrenceProblemSolution.Services
             var excludedDates = LoadExcludedDates(conn, extendedRangeStart, extendedRangeEnd);
             Printer.PrintStepInfo("Loaded excluded dates", excludedDates.Count.ToString(), ConsoleColor.White);
 
+            // Add near the top (after LoadExcludedDates)
+            var clientAuthorizations = LoadClientAuthorizations(
+                conn,
+               clientId ?? 0,
+                newScheduleRequest.ServiceType,
+                extendedRangeStart,
+                extendedRangeEnd);
+
+
+
             // Initialize dictionaries for tracking hours and patterns
             var dailyHoursDict = new Dictionary<DateTime, double>();
             var weeklyHoursDict = new Dictionary<string, double>();
+            // NEW – AUTHORIZATION USAGE
+            var dailyHoursAuth = new Dictionary<DateTime, double>();
+            var weeklyHoursAuth = new Dictionary<string, double>();
+            var monthlyHoursAuth = new Dictionary<string, double>();
+            var yearlyHoursAuth = new Dictionary<int, double>();
+
+            var dailyVisitsAuth = new Dictionary<DateTime, int>();
+            var weeklyVisitsAuth = new Dictionary<string, int>();
+            var monthlyVisitsAuth = new Dictionary<string, int>();
+            var yearlyVisitsAuth = new Dictionary<int, int>();
+            var usageSummary = new PatternUsageSummary
+            {
+                ServiceType = newScheduleRequest.ServiceType
+            };
 
             // Get client names for schedules
             var scheduleClientMap = ScheduleRepository.GetClientNamesForSchedules(conn, patterns.Select(p => p.ScheduleId).Distinct().ToList());
@@ -62,24 +87,44 @@ namespace RecurrenceProblemSolution.Services
             // STEP 2: Materialize EXISTING patterns and build dictionaries
             // =========================================================================
             var step2Stopwatch = Stopwatch.StartNew();
-            Printer.PrintStepInfo("Materializing existing patterns", $"{patterns.Count} patterns and building dictionaries...", ConsoleColor.Blue);
-            allShifts = MaterializeExistingPatterns(patterns, extendedRangeStart, extendedRangeEnd, excludedDates, dailyHoursDict, weeklyHoursDict, scheduleClientMap);
-            step2Stopwatch.Stop();
-            Printer.PrintStepCompleted("STEP 2", "Materialize existing", step2Stopwatch.ElapsedMilliseconds, ConsoleColor.Green);
+            //Printer.PrintStepInfo("Materializing existing patterns", $"{patterns.Count} patterns and building dictionaries...", ConsoleColor.Blue);
+            //allShifts = MaterializeExistingPatterns(patterns, extendedRangeStart, extendedRangeEnd, excludedDates, dailyHoursDict, weeklyHoursDict, scheduleClientMap);
+            //step2Stopwatch.Stop();
+            //Printer.PrintStepCompleted("STEP 2", "Materialize existing", step2Stopwatch.ElapsedMilliseconds, ConsoleColor.Green);
             // =========================================================================
             // STEP 3: Materialize NEW schedule and build weekly hours dictionary
             // =========================================================================
             var step3Stopwatch = Stopwatch.StartNew();
-            var newScheduleOccurrences = MaterializeNewSchedule(newScheduleRequest, extendedRangeStart, extendedRangeEnd, dailyHoursDict, weeklyHoursDict);
-            Printer.PrintStepInfo("Materialized new occurrences", newScheduleOccurrences.Count.ToString(), ConsoleColor.Blue);
+            //var newScheduleOccurrences = MaterializeNewSchedule(newScheduleRequest, extendedRangeStart, extendedRangeEnd, dailyHoursDict, weeklyHoursDict, usageSummary);
+            //Printer.PrintStepInfo("Materialized new occurrences", newScheduleOccurrences.Count.ToString(), ConsoleColor.Blue);
 
-            var newScheduleDuration = CalculateShiftDuration(newScheduleRequest.StartTime, newScheduleRequest.EndTime);
+            //var newScheduleDuration = CalculateShiftDuration(newScheduleRequest.StartTime, newScheduleRequest.EndTime);
 
             // Create new shifts with cumulatives
-            var newShifts = CreateNewShifts(newScheduleOccurrences, newScheduleRequest, newScheduleDuration, dailyHoursDict, weeklyHoursDict, WEEK_START_DAY);
+            //var newShifts = CreateNewShifts(newScheduleOccurrences, newScheduleRequest, newScheduleDuration, dailyHoursDict, weeklyHoursDict, WEEK_START_DAY);
+            //allShifts.AddRange(newShifts);
+            //step3Stopwatch.Stop();
+            //Printer.PrintStepCompleted("STEP 3", "Materialize new", step3Stopwatch.ElapsedMilliseconds, ConsoleColor.Green);
+
+            // STEP 2 + 3 – ONE CALL
+            allShifts.AddRange(MaterializeExistingPatterns(
+                patterns, extendedRangeStart, extendedRangeEnd, excludedDates,
+                dailyHoursDict, weeklyHoursDict,
+                dailyHoursAuth, weeklyHoursAuth, monthlyHoursAuth, yearlyHoursAuth,
+                dailyVisitsAuth, weeklyVisitsAuth, monthlyVisitsAuth, yearlyVisitsAuth,
+                scheduleClientMap));
+
+            var newOccurrences = MaterializeNewSchedule(
+                newScheduleRequest, extendedRangeStart, extendedRangeEnd,
+                dailyHoursDict, weeklyHoursDict,
+                dailyHoursAuth, weeklyHoursAuth, monthlyHoursAuth, yearlyHoursAuth,
+                dailyVisitsAuth, weeklyVisitsAuth, monthlyVisitsAuth, yearlyVisitsAuth,
+                usageSummary);
+
+            var newShifts = CreateNewShifts(newOccurrences, newScheduleRequest,
+                            CalculateShiftDuration(newScheduleRequest.StartTime, newScheduleRequest.EndTime),
+                            dailyHoursDict, weeklyHoursDict, WEEK_START_DAY);
             allShifts.AddRange(newShifts);
-            step3Stopwatch.Stop();
-            Printer.PrintStepCompleted("STEP 3", "Materialize new", step3Stopwatch.ElapsedMilliseconds, ConsoleColor.Green);
 
             // =========================================================================
             // STEP 4: Sort all shifts by Date, then StartTime
@@ -89,6 +134,8 @@ namespace RecurrenceProblemSolution.Services
             step4Stopwatch.Stop();
 
             Printer.PrintStepCompleted("STEP 4", "Sort all shifts", step4Stopwatch.ElapsedMilliseconds, ConsoleColor.Green);
+
+            List<ClientAuthorization> clientServiceAuthorizations = LoadClientAuthorizations(conn, clientId ?? 0, newScheduleRequest.ServiceType, extendedRangeStart, extendedRangeEnd);
 
             // =========================================================================
             // STEP 5: Detect conflicts for new schedule shifts (single-pass optimized)
@@ -120,61 +167,140 @@ namespace RecurrenceProblemSolution.Services
                     //conflicts.AddRange(ConflictDetector.CheckWeeklyHourLimitConflict(shift, caregiverData));
                     conflicts.AddRange(ConflictDetector.CheckDailyHourLimitConflict(shift, caregiverData, dailyHoursDict));
                     conflicts.AddRange(ConflictDetector.CheckWeeklyHourLimitConflict(shift, caregiverData, weeklyHoursDict, WEEK_START_DAY));
+                    conflicts.AddRange(ConflictDetector.CheckAuthorizationLimitConflict(
+                        shift,
+                        clientServiceAuthorizations,
+                        dailyHoursAuth, weeklyHoursAuth, monthlyHoursAuth, yearlyHoursAuth,
+                        dailyVisitsAuth, weeklyVisitsAuth, monthlyVisitsAuth, yearlyVisitsAuth,
+                        WEEK_START_DAY));
                 }
             }
             step5Stopwatch.Stop();
             Printer.PrintStepCompleted("STEP 5", "Calculate & detect conflicts", step5Stopwatch.ElapsedMilliseconds, ConsoleColor.Green);
 
             PrintSummary(overallStopwatch, initialMemory, step1Stopwatch, step2Stopwatch, step3Stopwatch, step4Stopwatch, step5Stopwatch, allShifts, conflicts);
-            return (allShifts, conflicts);
+            return (allShifts, conflicts, usageSummary);
         }
-
-        // =========================================================================
-        // Helper Methods for Materialization and Calculation
-        // =========================================================================
 
         /// <summary>
         /// Materializes existing patterns into shifts and populates dictionaries.
         /// </summary>
-        private static List<MaterializedShift> MaterializeExistingPatterns(List<PatternData> patterns, DateTime extendedRangeStart, DateTime extendedRangeEnd, HashSet<(int, DateTime)> excludedDates, Dictionary<DateTime, double> dailyHoursDict, Dictionary<string, double> weeklyHoursDict, Dictionary<int, string> scheduleClientMap)
+        //    private static List<MaterializedShift> MaterializeExistingPatterns(List<PatternData> patterns, DateTime extendedRangeStart, DateTime extendedRangeEnd, HashSet<(int, DateTime)> excludedDates, Dictionary<DateTime, double> dailyHoursDict, Dictionary<string, double> weeklyHoursDict, Dictionary<int, string> scheduleClientMap, Dictionary<DateTime, double> dailyHoursAuth,
+        //Dictionary<string, double> weeklyHoursAuth,
+        //Dictionary<string, double> monthlyHoursAuth,
+        //Dictionary<int, double> yearlyHoursAuth,
+        //Dictionary<DateTime, int> dailyVisitsAuth,
+        //Dictionary<string, int> weeklyVisitsAuth,
+        //Dictionary<string, int> monthlyVisitsAuth,
+        //Dictionary<int, int> yearlyVisitsAuth)
+        //    {
+        //        var allShifts = new List<MaterializedShift>();
+        //        foreach (var pattern in patterns)
+        //        {
+        //            var occurrences = RecurrenceMaterializer.Materialize(pattern.StartDate, pattern.EndDate, pattern.RecurrenceRule);
+        //            foreach (var occurrence in occurrences)
+        //            {
+        //                if (occurrence < extendedRangeStart || occurrence > extendedRangeEnd) continue;
+        //                if (excludedDates.Contains((pattern.ScheduleId, occurrence))) continue;
+
+        //                // Calculate duration and handle overnight
+        //                var startDateTime = occurrence.Date.Add(pattern.StartTime);
+        //                var endDateTime = occurrence.Date.Add(pattern.EndTime);
+        //                if (pattern.EndTime < pattern.StartTime)
+        //                    endDateTime = endDateTime.AddDays(1);
+        //                var duration = (endDateTime - startDateTime).TotalHours;
+
+        //                // Accumulate daily hours
+        //                AccumulateDailyHours(occurrence.Date, duration, pattern.EndTime < pattern.StartTime, startDateTime, endDateTime, dailyHoursDict);
+
+        //                // ---- weekly ------------------------------------------------
+        //                AddToWeekly(occurrence.Date, duration, weeklyHoursDict, WEEK_START_DAY);
+
+        //                AccumulateAuthorizationUsage(
+        //            occurrence.Date, duration,
+        //            dailyHoursAuth, weeklyHoursAuth, monthlyHoursAuth, yearlyHoursAuth,
+        //            dailyVisitsAuth, weeklyVisitsAuth, monthlyVisitsAuth, yearlyVisitsAuth,
+        //            WEEK_START_DAY);
+
+        //                // Create shift
+        //                string clientName = scheduleClientMap.GetValueOrDefault(pattern.ScheduleId, "");
+        //                allShifts.Add(new MaterializedShift
+        //                {
+        //                    Date = occurrence,
+        //                    StartTime = pattern.StartTime,
+        //                    EndTime = pattern.EndTime,
+        //                    DurationHours = duration,
+        //                    ScheduleId = pattern.ScheduleId,
+        //                    PatternId = pattern.PatternId,
+        //                    CaregiverId = pattern.CaregiverId,
+        //                    CaregiverName = pattern.CaregiverName,
+        //                    ClientName = clientName,
+        //                    ClientLocation = pattern.ClientLocation,
+        //                    IsNewSchedule = false,
+        //                    ServiceType = pattern.ServiceType
+        //                });
+        //            }
+        //        }
+        //        return allShifts;
+        //    }
+
+        private static List<MaterializedShift> MaterializeExistingPatterns(
+    List<PatternData> patterns,
+    DateTime extendedRangeStart, DateTime extendedRangeEnd,
+    HashSet<(int, DateTime)> excludedDates,
+    Dictionary<DateTime, double> dailyHoursDict,
+    Dictionary<string, double> weeklyHoursDict,
+    // AUTH dicts
+    Dictionary<DateTime, double> dailyHoursAuth,
+    Dictionary<string, double> weeklyHoursAuth,
+    Dictionary<string, double> monthlyHoursAuth,
+    Dictionary<int, double> yearlyHoursAuth,
+    Dictionary<DateTime, int> dailyVisitsAuth,
+    Dictionary<string, int> weeklyVisitsAuth,
+    Dictionary<string, int> monthlyVisitsAuth,
+    Dictionary<int, int> yearlyVisitsAuth,
+    Dictionary<int, string> scheduleClientMap)
         {
             var allShifts = new List<MaterializedShift>();
-            foreach (var pattern in patterns)
+            foreach (var p in patterns)
             {
-                var occurrences = RecurrenceMaterializer.Materialize(pattern.StartDate, pattern.EndDate, pattern.RecurrenceRule);
-                foreach (var occurrence in occurrences)
+                var occs = RecurrenceMaterializer.Materialize(p.StartDate, p.EndDate, p.RecurrenceRule);
+                foreach (var occ in occs)
                 {
-                    if (occurrence < extendedRangeStart || occurrence > extendedRangeEnd) continue;
-                    if (excludedDates.Contains((pattern.ScheduleId, occurrence))) continue;
+                    if (occ < extendedRangeStart || occ > extendedRangeEnd) continue;
+                    if (excludedDates.Contains((p.ScheduleId, occ))) continue;
 
-                    // Calculate duration and handle overnight
-                    var startDateTime = occurrence.Date.Add(pattern.StartTime);
-                    var endDateTime = occurrence.Date.Add(pattern.EndTime);
-                    if (pattern.EndTime < pattern.StartTime)
-                        endDateTime = endDateTime.AddDays(1);
-                    var duration = (endDateTime - startDateTime).TotalHours;
+                    var startDt = occ.Date.Add(p.StartTime);
+                    var endDt = occ.Date.Add(p.EndTime);
+                    if (p.EndTime < p.StartTime) endDt = endDt.AddDays(1);
+                    var duration = (endDt - startDt).TotalHours;
 
-                    // Accumulate daily hours
-                    AccumulateDailyHours(occurrence.Date, duration, pattern.EndTime < pattern.StartTime, startDateTime, endDateTime, dailyHoursDict);
+                    // caregiver limits
+                    AccumulateDailyHours(occ.Date, duration, p.EndTime < p.StartTime,
+                                         startDt, endDt, dailyHoursDict);
+                    AddToWeekly(occ.Date, duration, weeklyHoursDict, WEEK_START_DAY);
 
-                    // ---- weekly ------------------------------------------------
-                    AddToWeekly(occurrence.Date, duration, weeklyHoursDict, WEEK_START_DAY);
+                    // AUTHORIZATION usage
+                    AccumulateAuthorizationUsage(
+                        occ.Date, duration,
+                        dailyHoursAuth, weeklyHoursAuth, monthlyHoursAuth, yearlyHoursAuth,
+                        dailyVisitsAuth, weeklyVisitsAuth, monthlyVisitsAuth, yearlyVisitsAuth,
+                        WEEK_START_DAY);
 
-                    // Create shift
-                    string clientName = scheduleClientMap.GetValueOrDefault(pattern.ScheduleId, "");
                     allShifts.Add(new MaterializedShift
                     {
-                        Date = occurrence,
-                        StartTime = pattern.StartTime,
-                        EndTime = pattern.EndTime,
+                        Date = occ,
+                        StartTime = p.StartTime,
+                        EndTime = p.EndTime,
                         DurationHours = duration,
-                        ScheduleId = pattern.ScheduleId,
-                        PatternId = pattern.PatternId,
-                        CaregiverId = pattern.CaregiverId,
-                        CaregiverName = pattern.CaregiverName,
-                        ClientName = clientName,
-                        ClientLocation = pattern.ClientLocation,
-                        IsNewSchedule = false
+                        ScheduleId = p.ScheduleId,
+                        PatternId = p.PatternId,
+                        CaregiverId = p.CaregiverId,
+                        CaregiverName = p.CaregiverName,
+                        ClientName = scheduleClientMap.GetValueOrDefault(p.ScheduleId, ""),
+                        ClientLocation = p.ClientLocation,
+                        IsNewSchedule = false,
+                        ServiceType = p.ServiceType
                     });
                 }
             }
@@ -214,28 +340,92 @@ namespace RecurrenceProblemSolution.Services
         /// <summary>
         /// Materializes new schedule occurrences.
         /// </summary>
-        private static List<DateTime> MaterializeNewSchedule(NewScheduleRequest request, DateTime extendedRangeStart, DateTime extendedRangeEnd, Dictionary<DateTime, double> dailyHoursDict, Dictionary<string, double> weeklyHoursDict)
+        //    private static List<DateTime> MaterializeNewSchedule(NewScheduleRequest request, DateTime extendedRangeStart, DateTime extendedRangeEnd, Dictionary<DateTime, double> dailyHoursDict, Dictionary<string, double> weeklyHoursDict, PatternUsageSummary usageSummary, Dictionary<DateTime, double> dailyHoursAuth,
+        //Dictionary<string, double> weeklyHoursAuth,
+        //Dictionary<string, double> monthlyHoursAuth,
+        //Dictionary<int, double> yearlyHoursAuth,
+        //Dictionary<DateTime, int> dailyVisitsAuth,
+        //Dictionary<string, int> weeklyVisitsAuth,
+        //Dictionary<string, int> monthlyVisitsAuth,
+        //Dictionary<int, int> yearlyVisitsAuth)
+        //    {
+        //        var occurrences = RecurrenceMaterializer.Materialize(request.StartDate, request.EndDate, request.RecurrenceRule)
+        //            .Where(d => d >= extendedRangeStart && d <= extendedRangeEnd)
+        //            .ToList();
+
+        //        foreach (var occurrence in occurrences)
+        //        {
+        //            var startDateTime = occurrence.Date.Add(request.StartTime);
+        //            var endDateTime = occurrence.Date.Add(request.EndTime);
+        //            if (request.EndTime < request.StartTime)
+        //                endDateTime = endDateTime.AddDays(1);
+        //            var duration = (endDateTime - startDateTime).TotalHours;
+
+        //            // Accumulate daily hours
+        //            AccumulateDailyHours(occurrence.Date, duration, request.EndTime < request.StartTime, startDateTime, endDateTime, dailyHoursDict);
+
+        //            // ---- weekly ------------------------------------------------
+        //            AddToWeekly(occurrence.Date, duration, weeklyHoursDict, WEEK_START_DAY);
+
+        //            // ---------- NEW: build usage summary while we have the new shifts ----------
+
+        //            AccumulateAuthorizationUsage(
+        //           occurrence.Date, duration,
+        //           dailyHoursAuth, weeklyHoursAuth, monthlyHoursAuth, yearlyHoursAuth,
+        //           dailyVisitsAuth, weeklyVisitsAuth, monthlyVisitsAuth, yearlyVisitsAuth,
+        //           WEEK_START_DAY);
+        //            usageSummary.TotalHours += duration;
+        //            usageSummary.TotalVisits += 1;
+
+        //        }
+        //        return occurrences;
+        //    }
+        private static List<DateTime> MaterializeNewSchedule(
+            NewScheduleRequest request,
+            DateTime extendedRangeStart, DateTime extendedRangeEnd,
+            Dictionary<DateTime, double> dailyHoursDict,
+            Dictionary<string, double> weeklyHoursDict,
+            // AUTH dicts
+            Dictionary<DateTime, double> dailyHoursAuth,
+            Dictionary<string, double> weeklyHoursAuth,
+            Dictionary<string, double> monthlyHoursAuth,
+            Dictionary<int, double> yearlyHoursAuth,
+            Dictionary<DateTime, int> dailyVisitsAuth,
+            Dictionary<string, int> weeklyVisitsAuth,
+            Dictionary<string, int> monthlyVisitsAuth,
+            Dictionary<int, int> yearlyVisitsAuth,
+            PatternUsageSummary usageSummary)
         {
-            var occurrences = RecurrenceMaterializer.Materialize(request.StartDate, request.EndDate, request.RecurrenceRule)
-                .Where(d => d >= extendedRangeStart && d <= extendedRangeEnd)
-                .ToList();
+            var occs = RecurrenceMaterializer.Materialize(request.StartDate, request.EndDate, request.RecurrenceRule)
+                        .Where(d => d >= extendedRangeStart && d <= extendedRangeEnd)
+                        .ToList();
 
-            foreach (var occurrence in occurrences)
+            var duration = CalculateShiftDuration(request.StartTime, request.EndTime);
+
+            foreach (var occ in occs)
             {
-                var startDateTime = occurrence.Date.Add(request.StartTime);
-                var endDateTime = occurrence.Date.Add(request.EndTime);
-                if (request.EndTime < request.StartTime)
-                    endDateTime = endDateTime.AddDays(1);
-                var duration = (endDateTime - startDateTime).TotalHours;
+                var startDt = occ.Date.Add(request.StartTime);
+                var endDt = occ.Date.Add(request.EndTime);
+                if (request.EndTime < request.StartTime) endDt = endDt.AddDays(1);
+                var hrs = (endDt - startDt).TotalHours;
 
-                // Accumulate daily hours
-                AccumulateDailyHours(occurrence.Date, duration, request.EndTime < request.StartTime, startDateTime, endDateTime, dailyHoursDict);
-                // ---- weekly ------------------------------------------------
-                AddToWeekly(occurrence.Date, duration, weeklyHoursDict, WEEK_START_DAY);
+                // caregiver limits
+                AccumulateDailyHours(occ.Date, hrs, request.EndTime < request.StartTime,
+                                     startDt, endDt, dailyHoursDict);
+                AddToWeekly(occ.Date, hrs, weeklyHoursDict, WEEK_START_DAY);
+
+                // AUTHORIZATION usage
+                AccumulateAuthorizationUsage(
+                    occ.Date, hrs,
+                    dailyHoursAuth, weeklyHoursAuth, monthlyHoursAuth, yearlyHoursAuth,
+                    dailyVisitsAuth, weeklyVisitsAuth, monthlyVisitsAuth, yearlyVisitsAuth,
+                    WEEK_START_DAY);
+
+                usageSummary.TotalHours += hrs;
+                usageSummary.TotalVisits += 1;
             }
-            return occurrences;
+            return occs;
         }
-
         /// <summary>
         /// Calculates shift duration, handling overnight.
         /// </summary>
@@ -248,7 +438,7 @@ namespace RecurrenceProblemSolution.Services
             }
             return duration;
         }
- 
+
         /// <summary>
         /// Creates new schedule shifts with cumulative hours.
         /// </summary>
@@ -284,7 +474,8 @@ namespace RecurrenceProblemSolution.Services
                     CaregiverName = request.CaregiverName,
                     ClientName = request.ClientName,
                     ClientLocation = request.ClientLocation ?? "28.7041,77.1025", // Consistent default
-                    IsNewSchedule = true
+                    IsNewSchedule = true,
+                    ServiceType = request.ServiceType
                 });
             }
             return newShifts;
@@ -443,6 +634,60 @@ namespace RecurrenceProblemSolution.Services
             return date.AddDays(-daysFromWeekStart).Date;
         }
 
+        private static List<ClientAuthorization> LoadClientAuthorizations(
+            NpgsqlConnection conn,
+            int clientId,
+            string? serviceType,
+            DateTime rangeStart,
+            DateTime rangeEnd)
+        {
+            var auths = new List<ClientAuthorization>();
+            // First get client_id from name
+            if (clientId <= 0) return new List<ClientAuthorization>();
+
+            string sql = @"
+        SELECT authorization_id, client_id, service_type, limit_type, limit_unit,
+               limit_value, auth_start, auth_end, is_active
+        FROM public.client_authorization
+        WHERE client_id = @cid
+          AND (service_type = @svc )
+          AND is_active = TRUE
+          AND auth_start <= @end
+          AND auth_end   >= @start;";
+
+            using var cmdAuth = new NpgsqlCommand(sql, conn);
+            cmdAuth.Parameters.AddWithValue("@cid", clientId);
+            cmdAuth.Parameters.AddWithValue("@svc", (object?)serviceType ?? DBNull.Value);
+            cmdAuth.Parameters.AddWithValue("@start", rangeStart);
+            cmdAuth.Parameters.AddWithValue("@end", rangeEnd);
+
+            using var rdr = cmdAuth.ExecuteReader();
+            while (rdr.Read())
+            {
+                auths.Add(new ClientAuthorization
+                {
+                    AuthorizationId = rdr.GetInt32(0),
+                    ClientId = rdr.GetInt32(1),
+                    ServiceType = rdr.GetString(2),
+                    LimitType = rdr.GetString(3),
+                    LimitUnit = rdr.GetString(4),
+                    LimitValue = (double)rdr.GetDecimal(5),
+                    AuthStart = rdr.GetDateTime(6),
+                    AuthEnd = rdr.GetDateTime(7),
+                    IsActive = rdr.GetBoolean(8)
+                });
+            }
+            return auths;
+        }
+        private static int? GetClientId(NpgsqlConnection conn, string clientName)
+        {
+            string sql = "SELECT client_id FROM public.client WHERE LOWER(client_name) = LOWER(@name) LIMIT 1;";
+            using var cmd = new NpgsqlCommand(sql, conn);
+            cmd.Parameters.AddWithValue("@name", clientName);
+            var result = cmd.ExecuteScalar();
+            return result is int id ? id : (int?)null;
+        }
+
         private static void AddToWeekly(
             DateTime date,
             double hours,
@@ -453,6 +698,37 @@ namespace RecurrenceProblemSolution.Services
             var weekKey = weekStart.ToString("yyyy-MM-dd");          // one-date key is enough
             weeklyHoursDict.TryAdd(weekKey, 0);
             weeklyHoursDict[weekKey] += hours;
+        }
+
+        private static void AccumulateAuthorizationUsage(
+     DateTime date,
+     double hours,
+     Dictionary<DateTime, double> dailyHours,
+     Dictionary<string, double> weeklyHours,
+     Dictionary<string, double> monthlyHours,
+     Dictionary<int, double> yearlyHours,
+     Dictionary<DateTime, int> dailyVisits,
+     Dictionary<string, int> weeklyVisits,
+     Dictionary<string, int> monthlyVisits,
+     Dictionary<int, int> yearlyVisits,
+     DayOfWeek weekStartDay)
+        {
+            var dayKey = date.Date;
+            var weekKey = GetWeekStartDate(date, weekStartDay).ToString("yyyy-MM-dd");
+            var monthKey = date.ToString("yyyy-MM");
+            var yearKey = date.Year;
+
+            // ---- hours ----
+            dailyHours[dayKey] = dailyHours.GetValueOrDefault(dayKey) + hours;
+            weeklyHours[weekKey] = weeklyHours.GetValueOrDefault(weekKey) + hours;
+            monthlyHours[monthKey] = monthlyHours.GetValueOrDefault(monthKey) + hours;
+            yearlyHours[yearKey] = yearlyHours.GetValueOrDefault(yearKey) + hours;
+
+            // ---- visits ----
+            dailyVisits[dayKey] = dailyVisits.GetValueOrDefault(dayKey) + 1;
+            weeklyVisits[weekKey] = weeklyVisits.GetValueOrDefault(weekKey) + 1;
+            monthlyVisits[monthKey] = monthlyVisits.GetValueOrDefault(monthKey) + 1;
+            yearlyVisits[yearKey] = yearlyVisits.GetValueOrDefault(yearKey) + 1;
         }
     }
 }

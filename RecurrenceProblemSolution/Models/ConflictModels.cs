@@ -50,7 +50,7 @@ namespace RecurrenceProblemSolution.Models
         public double CumulativeWeeklyHours { get; set; }
         public bool IsNewSchedule { get; set; } // True if this is from the new schedule being inserted
         public string ClientLocation { get; set; } = string.Empty; // Location for distance calculation
-
+        public string? ServiceType { get; set; }
         public DateTime GetFullStartDateTime() => Date.Add(StartTime);
         public DateTime GetFullEndDateTime() => Date.Add(EndTime);
     }
@@ -77,5 +77,12 @@ namespace RecurrenceProblemSolution.Models
         public string? CaregiverName { get; set; }
         public string? ClientName { get; set; }
         public string Severity { get; set; } = "Medium";
+    }
+    public class PatternUsageSummary
+    {
+        public int PatternId { get; set; } = 0;
+        public double TotalHours { get; set; } = 0;
+        public int TotalVisits { get; set; } = 0;
+        public string? ServiceType { get; set; }
     }
 }
